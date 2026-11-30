@@ -33,6 +33,8 @@ const TCP_BYTES: usize = 64 * 1024;
 const RTP_PAYLOAD: usize = 1200;
 const UDP_RETRY: Duration = Duration::from_millis(1);
 const INPUT_SLICE: Duration = Duration::from_millis(1);
+const RTP_PACKET_OVERHEAD: usize = 22;
+const BASE_PACING_BUDGET: Duration = Duration::from_millis(100);
 const REPAIR_AGE: Duration = Duration::from_millis(200);
 const MAX_CACHED_PACKET: usize = 1400;
 // Reserve transport storage independently of the source frame budget.
@@ -154,6 +156,7 @@ impl MediaHandle {
         });
         let (commands, receiver) = mpsc::sync_channel(32);
         let reactor = Reactor {
+            pacing: [false, true].map(|fast| Pacing::new(config.bitrate_bps, fast)),
             config, video, udp, udp_addr, listener: tcp, poll, commands: receiver, shared: shared.clone(),
             sources: std::array::from_fn(|_| Source::default()),
             sessions: std::array::from_fn(|_| None), tcp: std::array::from_fn(|_| None),
@@ -225,6 +228,7 @@ struct Frame {
     media_ns: u64,
     arrived: Instant,
     key: bool,
+    fast_pacing: bool,
 }
 impl Drop for Frame {
     fn drop(&mut self) { self.budget.fetch_sub(self.reserved, Ordering::Relaxed); }
@@ -379,6 +383,7 @@ struct TcpPeer {
 }
 struct Reactor {
     config: Arc<Config>, video: UnixDatagram, udp: UdpSocket, listener: TcpListener,
+    pacing: [Pacing; 2],
     udp_addr: SocketAddr,
     poll: Poll, commands: Receiver<Create>, shared: Arc<Shared>,
     sources: [Source; 4], sessions: [Option<Session>; MAX_VIDEO_SESSIONS], tcp: [Option<TcpPeer>; MAX_TCP],
@@ -406,14 +411,7 @@ impl Reactor {
             let mut next = now + Duration::from_millis(20);
             for session in self.sessions.iter().flatten() {
                 next = next.min(session.timeout);
-                if session.connected.is_some() && (session.sending.is_some() || !session.queue.is_empty()) {
-                    // Batch due packets on one 2ms reactor wake instead of a
-                    // timer/task notification for each RTP fragment.
-                    next = next.min(now + Duration::from_millis(2));
-                }
-                if let Some(pending) = session.sending.as_ref().and_then(|s| s.udp.as_ref()) {
-                    next = next.min(pending.retry_at);
-                }
+                if let Some(at) = self.media_wake(session, now) { next = next.min(at); }
             }
             let wait = if busy { Duration::ZERO } else { next.saturating_duration_since(now) };
             if let Err(error) = self.poll.poll(&mut events, Some(wait)) {
@@ -427,6 +425,33 @@ impl Reactor {
         self.shared.finished.send_replace(true);
     }
 
+    fn media_wake(&self, session: &Session, now: Instant) -> Option<Instant> {
+        let active = session.connected.is_some() && (session.sending.is_some() || !session.queue.is_empty());
+        let pending = session.sending.as_ref().and_then(|s| s.udp.as_ref()).map(|p| p.retry_at);
+        if !active { return pending; }
+        let fallback = now + Duration::from_millis(2);
+        if let Some(at) = pending { return Some(at.min(fallback)); }
+        // Fast-paced frames need their fragment ready time to sustain the rate
+        // without enlarging the burst credit.
+        if let Some(sending) = session.sending.as_ref().filter(|s| s.frame.fast_pacing && !s.failed && s.remaining < 64) {
+            if let Some(payload) = sending.frame.packets.get(sending.packet) {
+                let ready = self.fragment_ready(session.pace_next, sending, now, payload.len());
+                return Some(fallback.min(ready));
+            }
+        }
+        Some(fallback)
+    }
+
+    fn fast_pacing(&self, key: bool, packets: &[Arc<[u8]>]) -> bool {
+        // A large delta frame blocks following frames just like an IDR. Select
+        // the bounded fast rate once per AU, not per reader or per fragment.
+        key || packet_spacing(packets.iter().map(|p| p.len() + RTP_PACKET_OVERHEAD).sum(),
+            self.pacing[0].rate) > BASE_PACING_BUDGET
+    }
+
+    fn fragment_ready(&self, pace_next: Instant, sending: &Sending, now: Instant, payload_len: usize) -> Instant {
+        self.pacing[usize::from(sending.frame.fast_pacing)].fragment_ready(pace_next, now, payload_len)
+    }
 
     fn commands(&mut self, now: Instant) {
         let deleted = {
@@ -747,8 +772,9 @@ impl Reactor {
         if prefix_pps { packetize_nal(&source.pps, &mut packets); }
         for nal in Nals::new(&assembly.payload.bytes) { packetize_nal(nal, &mut packets); }
         source.need_idr = false;
+        let fast_pacing = self.fast_pacing(key, &packets);
         let frame = Arc::new(Frame { packets: packets.into_boxed_slice(), budget: self.budget.clone(), reserved: reservation,
-            bytes, sequence, media_ns, arrived: assembly.arrived, key });
+            bytes, sequence, media_ns, arrived: assembly.arrived, key, fast_pacing });
         let limit = self.queue_limit();
         for session in self.sessions.iter_mut().flatten().filter(|s| s.camera == camera) { session.enqueue(&frame, limit, now); }
     }
@@ -965,8 +991,6 @@ impl Reactor {
     }
 
     fn pace(&mut self, index: usize, session: &mut Session, clock: impl Fn() -> Instant) {
-        let rate = (self.config.bitrate_bps / 4).max(125_000);
-        let burst = Duration::from_nanos((4 * 1222 * 1_000_000_000u64) / rate);
         let mut retried_udp = false;
         for _ in 0..64 {
             let now = clock();
@@ -1015,9 +1039,7 @@ impl Reactor {
             let sending = session.sending.as_mut().unwrap();
             if sending.remaining >= 64 { break; }
             let payload = &sending.frame.packets[sending.packet];
-            let packet_time = Duration::from_nanos(((payload.len() + 22) as u64 * 1_000_000_000).div_ceil(rate));
-            session.pace_next = session.pace_next.max(now.checked_sub(burst).unwrap_or(now));
-            let ready = session.pace_next + packet_time;
+            let ready = self.fragment_ready(session.pace_next, sending, now, payload.len());
             if ready > now { break; }
             if ready.saturating_duration_since(sending.frame.arrived) > MAX_AGE { session.lose(); continue; }
             session.pace_next = ready;
@@ -1068,6 +1090,27 @@ fn rewrite_ssrcs(sdp: &str, old: (u32, Option<u32>), new: (u32, Option<u32>)) ->
         result.push_str(line); result.push_str("\r\n");
     }
     result
+}
+
+struct Pacing { rate: u64, burst: Duration }
+
+impl Pacing {
+    fn new(bitrate_bps: u64, fast: bool) -> Self {
+        let base = (bitrate_bps / 4).max(125_000);
+        // Bound the extra rate without enlarging the four-fragment burst.
+        let rate = base + if fast { base.min(1_000_000) } else { 0 };
+        let burst = Duration::from_nanos((4 * (RTP_PAYLOAD + RTP_PACKET_OVERHEAD) as u64 * 1_000_000_000) / rate);
+        Self { rate, burst }
+    }
+
+    fn fragment_ready(&self, next: Instant, now: Instant, payload_len: usize) -> Instant {
+        next.max(now.checked_sub(self.burst).unwrap_or(now))
+            + packet_spacing(payload_len + RTP_PACKET_OVERHEAD, self.rate)
+    }
+}
+
+fn packet_spacing(wire_bytes: usize, rate: u64) -> Duration {
+    Duration::from_nanos((wire_bytes as u64 * 1_000_000_000).div_ceil(rate))
 }
 
 fn producer_frame_start(now: Instant, media_ns: u64) -> Option<Instant> {
