@@ -114,8 +114,8 @@ MosaicCliOptions ParseMosaicCommandLine(int argc, char** argv) {
       options.fps = ParseMosaicFpsValue(RequireCliValue(argc, argv, &i, "--fps"));
     } else if (arg == "--camera-timestamp-path") {
       options.camera_timestamp_path = RequireCliValue(argc, argv, &i, "--camera-timestamp-path");
-      if (options.camera_timestamp_path != "observer" && options.camera_timestamp_path != "official")
-        throw std::invalid_argument("--camera-timestamp-path must be observer or official");
+      if (options.camera_timestamp_path != "official")
+        throw std::invalid_argument("--camera-timestamp-path must be official");
     } else {
       throw std::invalid_argument("unknown argument: " + arg);
     }
@@ -772,14 +772,14 @@ class MosaicPipeline final {
 };
 
 void PrintUsage(const char* program) {
-  std::cout << "Usage: " << program << " [--fps <25|30|40|50|60>] [--camera-timestamp-path <observer|official>] [--version|--help]\n"
+  std::cout << "Usage: " << program << " [--fps <25|30|40|50|60>] [--camera-timestamp-path <official>] [--version|--help]\n"
             << "Stream: four SC132 1280x1088 NV12 cameras -> "
             << robobaton_demo::kMosaicOutputWidth << "x" << robobaton_demo::kMosaicOutputHeight
             << " H.264 " << kMosaicBitrateKbps << "kbps default " << kDefaultMosaicFps
             << "fps rtsp://<board>:" << kMosaicPort << kMosaicPath << "\n"
             << "  --fps <25|30|40|50|60> Camera trigger and encoder metadata fps, default "
             << kDefaultMosaicFps << "\n"
-            << "  --camera-timestamp-path <observer|official> Startup timestamp path, default official\n";
+            << "  --camera-timestamp-path <official> Camera timestamp path\n";
 }
 
 void PrintMetric(const char* name, uint64_t value) {

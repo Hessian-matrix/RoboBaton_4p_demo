@@ -47,7 +47,7 @@ Usage:
 
 Purpose:
   Synchronize the X5 system clock from NTP without claiming daemon lock
-  unless ntpq reports a selected (*) peer.
+  unless ntpq reports both a selected (*) peer and synchronized NTP status.
   This is a manual recovery command, not a boot service. For persistent
   NTP-owner setup, use configure_x5_ntp_boot.py from this directory.
 
@@ -56,7 +56,7 @@ Options:
   --fallback-server <host-ip> Numeric fallback NTP source.
   --dns <primary,secondary>   Runtime DNS servers; default 223.5.5.5,223.6.6.6.
   --resolv-file <path>        Runtime resolver file; default /tmp/resolv.conf.
-  --ntpq-timeout <seconds>    Peer-lock wait limit; default 90.
+  --ntpq-timeout <seconds>    Daemon synchronization wait limit; default 90.
   --no-rtc                    Do not write the successful system time to RTC.
   --stop-ptp4l              Also stop ptp4l; disabled by default because ptp4l does not write CLOCK_REALTIME.
   --allow-unverified          Return 0 when one-shot sync succeeds but ntpq is absent.
@@ -69,11 +69,11 @@ Environment:
   HWCLOCK_BIN may override hwclock for controlled RTC verification tests.
 
 Exit codes:
-  0  System time synced and ntpq confirmed a selected (*) peer, or
-     --allow-unverified was supplied.
+  0  System time synced and ntpq confirmed a selected (*) peer and synchronized
+     NTP status, or --allow-unverified was supplied and ntpq is absent.
   1  Dependency, service, network, NTP, or RTC operation failed.
   2  One-shot sync succeeded, but ntpq is unavailable and daemon lock is unverified.
-  3  ntpq is available, but no selected (*) peer appeared before timeout.
+  3  ntpq is available, but daemon synchronization was not verified before timeout.
 USAGE
 }
 
@@ -409,18 +409,22 @@ check_ntpq_lock() {
 
     deadline=$(( $(date +%s) + NTPQ_TIMEOUT_S ))
     peers=""
+    # A peer can be selected after a step while the system still reports leap_alarm.
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        peers="$($ntpq_bin -pn 2>/dev/null || true)"
-        if printf '%s\n' "$peers" | grep -Eq '^[[:space:]]*\*'; then
-            printf '%s\n' "$peers"
-            log_msg "ntpq confirmed a selected (*) peer"
+        if peers="$(LC_ALL=C "$ntpq_bin" -pn 2>/dev/null)" &&
+            printf '%s\n' "$peers" | grep -Eq '^[[:space:]]*\*' &&
+            status="$(LC_ALL=C "$ntpq_bin" -n -c rv 2>/dev/null)" &&
+            printf '%s\n' "$status" | grep -Eq '^associd=0 status=[[:xdigit:]]{4} leap_(none|add_sec|del_sec), sync_ntp,' &&
+            printf '%s\n' "$status" | grep -Eq '(^|[[:space:],])peer=[1-9][0-9]*(,|[[:space:]]|$)'; then
+            printf '%s\n' "$peers" "$status"
+            log_msg "ntpq confirmed a selected (*) peer and synchronized NTP status"
             return 0
         fi
         sleep 2
     done
 
     printf '%s\n' "$peers"
-    warn_msg "ntpq is available, but no selected (*) peer appeared within ${NTPQ_TIMEOUT_S}s"
+    warn_msg "ntpq is available, but daemon synchronization was not verified within ${NTPQ_TIMEOUT_S}s"
     return 3
 }
 

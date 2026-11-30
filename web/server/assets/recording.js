@@ -38,6 +38,7 @@ class RecordingView {
   render() {
     const status = this.status; const fresh = this.fresh(); const locked = !fresh || this.busy || this.uncertainAck !== null;
     const active = status && ['starting', 'recording', 'stopping'].includes(status.state);
+    const startupMp4 = status?.format === 'mp4' && status.health_scope === 'producer_session';
     const configure = !locked && status.can_start;
     this.node('format').disabled = !configure;
     this.node('storage').disabled = !configure;
@@ -46,7 +47,7 @@ class RecordingView {
     this.node('skip').disabled = !configure || mp4;
     this.node('interval').disabled = !configure || this.node('skip').value === '1';
     this.node('start').disabled = !configure || (mp4 && !status.mp4_available);
-    this.node('stop').disabled = locked || !status || status.state !== 'recording';
+    this.node('stop').disabled = locked || !status || status.state !== 'recording' || startupMp4;
     this.node('form').setAttribute('aria-busy', String(this.busy));
     const labels = { idle: '空闲', starting: '正在启动', recording: '录制中', stopping: '正在停止 · 排空 / 封装中', complete: '录制完成', partial: '部分完成', failed: '录制失败' };
     i18n.text(this.node('state'), fresh ? labels[status.state] : '状态不可用 / 已过期 · 控制已禁用');
@@ -55,6 +56,7 @@ class RecordingView {
     if (this.uncertainAck !== null) { message = '命令结果不确定，正在查询设备确认。请勿盲目重试；录制可能仍在运行。'; params = {}; }
     else if (this.busy) { message = '等待设备确认命令；收到确认后继续查询实际录制状态。'; params = {}; }
     else if (fresh && status.state === 'stopping') { message = '设备正在排空写入队列、关闭文件或完成 MP4 封装。请等待最终结果，不要断电。'; params = {}; }
+    else if (fresh && startupMp4 && status.state === 'recording') { message = '启动时自动录制的 MP4 需要正常退出应用才能完成；不能从网页停止。'; params = {}; }
     else if (!fresh && !message) { message = '等待设备实时录制状态；不会使用过期数据执行控制。'; params = {}; }
     i18n.text(this.node('message'), message, params);
     if (!status) return;

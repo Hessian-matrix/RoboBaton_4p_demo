@@ -47,7 +47,7 @@ void PrintUsage(const char* program, bool include_imu_options) {
             << "  --frame-timeout-ms <ms> Frame-set pending timeout, default 100\n"
             << "  --trigger-mode <vin_lpwm> SC132 hardware trigger, default "
             << kDefaultSc132TriggerMode << "\n";
-  std::cout << "  --camera-timestamp-path <observer|official> Startup camera timestamp path, default official\n";
+  std::cout << "  --camera-timestamp-path <official> Camera timestamp path\n";
   if (include_imu_options) {
     std::cout << "  --web/--no-web   Enable/disable HTTP, WebRTC and IMU preview (default on)\n"
               << "  --rtsp/--no-rtsp Enable/disable independent RTSP output (default off)\n"
@@ -60,7 +60,7 @@ void PrintUsage(const char* program, bool include_imu_options) {
               << kDefaultImuSampleRateHz << "\n";
 
     std::cout << "  --imu-sample-drop-policy <allow-counted|strict> Invalid six-axis payload policy, default allow-counted\n";
-    std::cout << "  --imu-timestamp-mode <host|tmst> Kernel IIO timestamp mode, default host\n";
+    std::cout << "  --imu-timestamp-mode <host> Kernel IIO timestamp mode\n";
     std::cout << "  --imu-fsync-diagnostics <on|off> Independent FSYNC diagnostics, default on; does not correct sample time\n";
     std::cout << "  --imu-start-order <imu-first|camera-first> IMU startup order, default camera-first\n";
     std::cout << "  --print-rate-hz HZ IMU terminal output rate, default min(sample-rate-hz, 10); 0 disables IMU sample output\n";
@@ -169,8 +169,7 @@ uint32_t ParseImuSampleDropPolicy(const std::string& text) {
 
 uint32_t ParseImuTimestampMode(const std::string& text) {
   if (text == "host") return ICM42670_TIMESTAMP_MODE_HOST;
-  if (text == "tmst") return ICM42670_TIMESTAMP_MODE_TMST;
-  throw std::invalid_argument("--imu-timestamp-mode must be host or tmst");
+  throw std::invalid_argument("--imu-timestamp-mode must be host");
 }
 
 // 将 sensor_demo 的启动顺序文本收敛为内部强类型枚举。
@@ -364,12 +363,11 @@ void ValidateOptions(const Options& options, bool record_frame_skip_set) {
   if (options.trigger_mode != "vin_lpwm") {
     throw std::invalid_argument("--trigger-mode must be vin_lpwm");
   }
-  if (options.camera_timestamp_path != "observer" && options.camera_timestamp_path != "official") {
-    throw std::invalid_argument("--camera-timestamp-path must be observer or official");
+  if (options.camera_timestamp_path != "official") {
+    throw std::invalid_argument("--camera-timestamp-path must be official");
   }
-  if (options.imu_timestamp_mode != ICM42670_TIMESTAMP_MODE_HOST &&
-      options.imu_timestamp_mode != ICM42670_TIMESTAMP_MODE_TMST) {
-    throw std::invalid_argument("--imu-timestamp-mode must be host or tmst");
+  if (options.imu_timestamp_mode != ICM42670_TIMESTAMP_MODE_HOST) {
+    throw std::invalid_argument("--imu-timestamp-mode must be host");
   }
   if (!options.capture_directory.empty() && options.capture_directory.front() != '/') {
     throw std::invalid_argument("--capture-dir/capture.save_path path must be absolute");
@@ -547,11 +545,14 @@ Options ParseSensorDemoCommandLineWithConfig(int argc, char** argv, Options opti
 // Configure the startup-only camera timestamp path and trigger ownership.
 // Both selectors are written before libsc132 starts; capture does not hot-swap them.
 void ConfigureSc132TriggerMode(const Options& options) {
-  if (options.camera_timestamp_path != "observer" && options.camera_timestamp_path != "official") {
-    throw std::invalid_argument("camera_timestamp_path must be observer or official");
+  if (options.camera_timestamp_path != "official") {
+    throw std::invalid_argument("camera_timestamp_path must be official");
   }
   if (setenv("SC132_TIMESTAMP_PATH", options.camera_timestamp_path.c_str(), 1) != 0) {
     throw std::runtime_error("set SC132_TIMESTAMP_PATH failed");
+  }
+  if (unsetenv("SC132_TEST_EXPOSURE_MIDPOINT") != 0) {
+    throw std::runtime_error("clear SC132_TEST_EXPOSURE_MIDPOINT failed");
   }
   std::cout << "SC132_TIMESTAMP_PATH=" << options.camera_timestamp_path << " (startup only)\n";
   if (setenv(kSc132TriggerModeEnv, options.trigger_mode.c_str(), 1) != 0) {

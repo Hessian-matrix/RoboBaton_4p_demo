@@ -25,6 +25,8 @@ const MAX_AGE: Duration = Duration::from_millis(250);
 const HANDSHAKE: Duration = Duration::from_secs(15);
 const SOURCE_FRESH: Duration = Duration::from_secs(2);
 const SESSION_BYTES: usize = 4 * 1024 * 1024;
+const MAX_VIDEO_SESSIONS: usize = 8;
+const MAX_CAMERA_SESSIONS: usize = 2;
 const MAX_TCP: usize = 32;
 const MAX_REMOTE_ENDPOINTS: usize = 64;
 const TCP_BYTES: usize = 64 * 1024;
@@ -65,6 +67,31 @@ pub struct PreviewQueue {
     pub udp_backpressure: u64,
 }
 
+#[derive(Clone, Copy, Serialize)]
+pub struct VideoAdmission {
+    max_sessions: usize,
+    max_per_camera: usize,
+    occupied_total: usize,
+    occupied_by_camera: [usize; 4],
+    rejected_total_limit: u64,
+    rejected_camera_limit: u64,
+    rejected_command_full: u64,
+}
+
+impl VideoAdmission {
+    fn new(max_sessions: usize) -> Self {
+        Self {
+            max_sessions: max_sessions.min(MAX_VIDEO_SESSIONS),
+            max_per_camera: MAX_CAMERA_SESSIONS,
+            occupied_total: 0,
+            occupied_by_camera: [0; 4],
+            rejected_total_limit: 0,
+            rejected_camera_limit: 0,
+            rejected_command_full: 0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MediaHandle { inner: Arc<HandleInner> }
 struct HandleInner {
@@ -81,8 +108,9 @@ struct Shared {
 }
 struct Snapshot {
     cameras: [CameraStatus; 4],
-    ids: [Option<String>; 8],
+    ids: [Option<String>; MAX_VIDEO_SESSIONS],
     deleted: Vec<String>,
+    admission: VideoAdmission,
 }
 struct Create {
     camera: usize,
@@ -121,6 +149,7 @@ impl MediaHandle {
             state: Mutex::new(Snapshot {
                 cameras: std::array::from_fn(|i| CameraStatus { camera_id: i, web: initial_state(&config, i), ipc_drops: 0, preview_queue: PreviewQueue::default() }),
                 ids: std::array::from_fn(|_| None), deleted: Vec::with_capacity(8),
+                admission: VideoAdmission::new(config.max_video_sessions),
             }),
         });
         let (commands, receiver) = mpsc::sync_channel(32);
@@ -139,7 +168,11 @@ impl MediaHandle {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut cancel = CancelCreate { cancelled: cancelled.clone(), waker: self.inner.waker.clone(), armed: true };
         self.inner.commands.try_send(Create { camera, local_ip, offer, reply, cancelled }).map_err(|e| match e {
-            mpsc::TrySendError::Full(_) => ApiError::new(429, "limit", "video reader limit reached"),
+            mpsc::TrySendError::Full(_) => {
+                let mut snapshot = self.inner.shared.state.lock().unwrap();
+                snapshot.admission.rejected_command_full = snapshot.admission.rejected_command_full.saturating_add(1);
+                video_limit()
+            }
             mpsc::TrySendError::Disconnected(_) => stopping(),
         })?;
         let _ = self.inner.waker.wake();
@@ -157,6 +190,7 @@ impl MediaHandle {
     }
     pub fn demand(&self) -> u32 { self.inner.shared.demand.load(Ordering::Acquire) & 15 }
     pub fn cameras(&self) -> [CameraStatus; 4] { self.inner.shared.state.lock().unwrap().cameras.clone() }
+    pub fn admission(&self) -> VideoAdmission { self.inner.shared.state.lock().unwrap().admission }
     pub async fn shutdown(&self) {
         let mut finished = self.inner.shared.finished.subscribe();
         self.inner.shared.stop.store(true, Ordering::Release);
@@ -168,6 +202,8 @@ impl MediaHandle {
         if let Some(thread) = thread { let _ = tokio::task::spawn_blocking(move || thread.join()).await; }
     }
 }
+
+fn video_limit() -> ApiError { ApiError::new(429, "limit", "video reader limit reached") }
 fn stopping() -> ApiError { ApiError::new(503, "shutdown", "application is stopping") }
 fn initial_state(c: &Config, camera: usize) -> &'static str {
     if !c.web_enabled || c.camera_mask & (1 << camera) == 0 { "disabled" } else if c.codec != "h264" { "unsupported" } else { "idle" }
@@ -345,7 +381,7 @@ struct Reactor {
     config: Arc<Config>, video: UnixDatagram, udp: UdpSocket, listener: TcpListener,
     udp_addr: SocketAddr,
     poll: Poll, commands: Receiver<Create>, shared: Arc<Shared>,
-    sources: [Source; 4], sessions: [Option<Session>; 8], tcp: [Option<TcpPeer>; MAX_TCP],
+    sources: [Source; 4], sessions: [Option<Session>; MAX_VIDEO_SESSIONS], tcp: [Option<TcpPeer>; MAX_TCP],
     budget: Arc<AtomicUsize>, next_ssrc: u32,
 }
 impl Reactor {
@@ -413,13 +449,20 @@ impl Reactor {
                 Some(stopping())
             } else if !negotiation::valid_offer(&command.offer) {
                 Some(ApiError::new(400, "offer", "one receive-only video offer required"))
-            } else if self.sessions.iter().flatten().count() >= self.config.max_video_sessions.min(8)
-                || self.sessions.iter().flatten().filter(|s| s.camera == command.camera).count() >= 2 {
-                Some(ApiError::new(429, "limit", "video reader limit reached"))
+            } else if self.sessions.iter().flatten().count() >= self.config.max_video_sessions.min(MAX_VIDEO_SESSIONS) {
+                let mut snapshot = self.shared.state.lock().unwrap();
+                snapshot.admission.rejected_total_limit = snapshot.admission.rejected_total_limit.saturating_add(1);
+                Some(video_limit())
+            } else if self.sessions.iter().flatten().filter(|s| s.camera == command.camera).count() >= MAX_CAMERA_SESSIONS {
+                let mut snapshot = self.shared.state.lock().unwrap();
+                snapshot.admission.rejected_camera_limit = snapshot.admission.rejected_camera_limit.saturating_add(1);
+                Some(video_limit())
             } else { None };
             if let Some(error) = error { let _ = command.reply.send(Err(error)); continue; }
             let Some(index) = self.sessions.iter().position(Option::is_none) else {
-                let _ = command.reply.send(Err(ApiError::new(429, "limit", "video reader limit reached")));
+                let mut snapshot = self.shared.state.lock().unwrap();
+                snapshot.admission.rejected_total_limit = snapshot.admission.rejected_total_limit.saturating_add(1);
+                let _ = command.reply.send(Err(video_limit()));
                 continue;
             };
             let udp_ifindex = match local_ifindex(command.local_ip) {
@@ -454,7 +497,10 @@ impl Reactor {
                 repair_frames: VecDeque::new(),
                 pace_next: now, closing: false, congestion: 0, budget: self.budget.clone(), reserved: TRANSPORT_RESERVE,
             });
-            self.shared.state.lock().unwrap().ids[index] = self.sessions[index].as_ref().map(|s| s.id.clone());
+            let mut snapshot = self.shared.state.lock().unwrap();
+            snapshot.ids[index] = self.sessions[index].as_ref().map(|s| s.id.clone());
+            snapshot.admission.occupied_total += 1;
+            snapshot.admission.occupied_by_camera[command.camera] += 1;
         }
         self.shared.demand.store(self.sessions.iter().flatten().fold(0, |bits, s| bits | (1 << s.camera)), Ordering::Release);
     }
@@ -472,13 +518,17 @@ impl Reactor {
     fn remove(&mut self, index: usize, error: ApiError) {
         let Some(mut session) = self.sessions[index].take() else { return; };
         if let Some(reply) = session.reply.take() { let _ = reply.send(Err(error)); }
+        let camera = session.camera;
         // Dropping the sans-I/O owner releases DTLS, SRTP, cache and queues
         // synchronously; quota is not reusable before this destruction.
         drop(session);
         for peer in 0..MAX_TCP {
             if self.tcp[peer].as_ref().is_some_and(|p| p.owner == Some(index)) { self.close_tcp(peer); }
         }
-        self.shared.state.lock().unwrap().ids[index] = None;
+        let mut snapshot = self.shared.state.lock().unwrap();
+        snapshot.ids[index] = None;
+        snapshot.admission.occupied_total -= 1;
+        snapshot.admission.occupied_by_camera[camera] -= 1;
     }
 
     fn maintain(&mut self, now: Instant, first: usize) {

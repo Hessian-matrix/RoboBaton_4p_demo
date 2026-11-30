@@ -90,13 +90,10 @@ typedef struct sc132_frame_set {
 
 /* Frame-set reserved metadata, ABI 2.1: RAW low/high words, uncertainty ns,
  * acquisition generation, and validity magic. Public timestamps stay realtime.
- * Default official RAW is the earliest same-frame RAW IRQ timestamp minus
- * AON tv - trig_tv. Its physical error is unknown: uncertainty is UINT32_MAX
- * and timing validity is zero (not SC132_GROUP_TIMING_MAGIC). Bounded FIFO
- * FSYNC association is unsupported. Explicit observer uses bounded hardware
- * trigger mapping; uncertainty includes group skew.
- * SC132_TIMESTAMP_PATH is read once at startup: official (default) or observer.
- * Invalid values fail startup. Official never starts the SIF MMIO observer.
+ * Official RAW is the earliest same-frame RAW IRQ timestamp minus AON
+ * tv - trig_tv. Physical error is unknown: uncertainty is UINT32_MAX and
+ * timing validity is zero. Bounded FIFO FSYNC association is unsupported.
+ * The V2 release accepts only official for SC132_TIMESTAMP_PATH at startup.
  */
 #define SC132_GROUP_RAW_LO 0U
 #define SC132_GROUP_RAW_HI 1U
@@ -107,11 +104,10 @@ typedef struct sc132_frame_set {
 
 /*
  * DMA 帧只允许只读访问；以下合同明确时间域、借用引用和跨回调保留规则。
- * timestamp_ns 单位为 ns，属于 CLOCK_REALTIME 系统时间。默认 official 使用同一
+ * timestamp_ns 单位为 ns，属于 CLOCK_REALTIME 系统时间。V2 official 使用同一
  * out_img.info 的 RAW IRQ timestamps 减去 AON tv - trig_tv，再按帧组桥接 realtime；
  * 调度延迟可增大估计误差，不因桥接括号超过 200us 停止，也不授予有界 FSYNC validity。
- * 显式 observer 将 VIN LPWM 捕获经有界 VSYNC 交叉采样映射至 RAW，保留严格准入。
- * 两路径都跟随系统校时，允许回拨；元数据或时钟读取无效时停止，不使用到帧时间兜底。
+ * 允许系统时钟回拨；元数据或时钟读取无效时停止，不使用到帧时间兜底。
  * SC132_TRIGGER_MODE 仅接受 vin_lpwm；同域不表示已建立 IMU FSYNC 与曝光的硬件关联。
  * frame_set 及 item 数组仅在回调期间有效；items[i].frame 是 borrowed reference。
  * 消费者不得直接对库持有的 callback reference 调用 sc132_frame_release；若要跨 callback

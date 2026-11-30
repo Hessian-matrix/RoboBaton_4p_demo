@@ -4,17 +4,19 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <cstdio>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
+#include <time.h>
 #include <unistd.h>
 
 #include "cam_demo_media.h"
@@ -33,16 +35,34 @@ class FrameQueue {
   FrameQueue(const FrameQueue&) = delete;
   FrameQueue& operator=(const FrameQueue&) = delete;
 
-  bool Push(QueuedFrame&& frame) {
+  struct Snapshot {
+    size_t size = 0U;
+    uint64_t full_rejects = 0U;
+  };
+
+  struct Rejection {
+    const char* kind = nullptr;
+    Snapshot queue;
+    bool observed = false;
+  };
+
+  bool Push(QueuedFrame&& frame, Rejection& rejection) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopped_) {
+      rejection = {"closed", {frames_.size(), full_rejects_}, true};
       return false;
     }
     if (frames_.size() >= kQueueCapacity) {
       ++full_rejects_;
+      rejection = {"full", {frames_.size(), full_rejects_}, true};
       return false;
     }
-    frames_.emplace_back(std::move(frame));
+    try {
+      frames_.emplace_back(std::move(frame));
+    } catch (...) {
+      rejection = {nullptr, {frames_.size(), full_rejects_}, true};
+      throw;
+    }
     condition_.notify_one();
     return true;
   }
@@ -57,11 +77,6 @@ class FrameQueue {
     frames_.pop_front();
     return true;
   }
-
-  struct Snapshot {
-    size_t size = 0U;
-    uint64_t full_rejects = 0U;
-  };
 
   Snapshot GetSnapshot() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -193,6 +208,35 @@ struct FrameSetDiagnosticSnapshot {
   uint64_t calculated_skew_ns = 0U;
   std::array<FrameSetDiagnosticItem, kMaxChannels> items{};
 };
+
+struct CallbackFailureContext {
+  const char* stage = "frame_set_header";
+  const char* kind = nullptr;
+  uint32_t item_index = SC132_FRAME_SET_MAX_CAMERAS;
+  int32_t source_status = SC132_STATUS_OK;
+  FrameQueue::Rejection rejection;
+};
+
+struct CallbackFailureSnapshot {
+  CallbackFailureContext context;
+  const char* exception_kind = nullptr;
+  uint64_t raw_ns = 0U;
+  uint32_t struct_size = 0U;
+  uint32_t camera_count = 0U;
+  uint32_t source_generation = 0U;
+  uint64_t group_id = 0U;
+  uint64_t group_timestamp_ns = 0U;
+  std::array<FrameSetDiagnosticItem, kMaxChannels> items{};
+};
+
+uint64_t CallbackFailureRawNs() noexcept {
+  timespec now{};
+  if (::clock_gettime(CLOCK_MONOTONIC_RAW, &now) != 0) {
+    return 0U;
+  }
+  return static_cast<uint64_t>(now.tv_sec) * 1000000000ULL +
+         static_cast<uint64_t>(now.tv_nsec);
+}
 
 struct ChannelDiagnosticValues {
   uint64_t interval_send_count = 0U;
@@ -348,7 +392,7 @@ class FramePipeline::Impl {
     source_started_.store(true, std::memory_order_release);
   }
 
-  void HandleFrameSet(const sc132_frame_set_t& frame_set) {
+  void HandleFrameSet(const sc132_frame_set_t& frame_set, CallbackFailureContext& failure) {
     if (!accepting_.load(std::memory_order_acquire)) {
       return;
     }
@@ -357,6 +401,8 @@ class FramePipeline::Impl {
     if (frame_set.struct_size != sizeof(frame_set) || frame_set.camera_count == 0U ||
         frame_set.camera_count != expected_count ||
         frame_set.camera_count > SC132_FRAME_SET_MAX_CAMERAS) {
+      failure.kind = frame_set.struct_size == sizeof(frame_set) && frame_set.camera_count == 0U
+                         ? "empty" : "invalid";
       throw std::runtime_error("invalid SC frame-set header");
     }
 
@@ -371,26 +417,42 @@ class FramePipeline::Impl {
       const sc132_frame_set_item_t& item = frame_set.items[index];
       if (item.camera_id >= static_cast<uint32_t>(kMaxChannels) || item.frame == nullptr ||
           !CameraMaskContains(options_.camera_mask, static_cast<int>(item.camera_id))) {
+        failure.stage = "frame_set_item";
+        failure.kind = "invalid";
+        failure.item_index = index;
         throw std::runtime_error("invalid SC frame-set item");
       }
       const uint32_t bit = 1U << item.camera_id;
       if ((observed_mask & bit) != 0U) {
+        failure.stage = "frame_set_item";
+        failure.kind = "duplicate_camera";
+        failure.item_index = index;
         throw std::runtime_error("duplicate SC camera id");
       }
       observed_mask |= bit;
 
       sc132_frame_info_t info{};
       info.struct_size = sizeof(info);
-      if (sc132_frame_get_info(item.frame, &info) != SC132_STATUS_OK ||
+      const int32_t info_status = sc132_frame_get_info(item.frame, &info);
+      if (info_status != SC132_STATUS_OK ||
           info.struct_size != sizeof(info) || info.camera_id != item.camera_id ||
           info.sequence != item.sequence || info.frame_id != item.frame_id ||
           info.timestamp_ns != item.timestamp_ns || info.width != item.width ||
           info.height != item.height || info.y_data == nullptr || info.uv_data == nullptr) {
+        failure.stage = "frame_get_info";
+        failure.item_index = index;
+        failure.kind = info_status == SC132_STATUS_OK ? "mismatch" : "source_status";
+        failure.source_status = info_status;
         throw std::runtime_error("SC frame info mismatch");
       }
       const uint64_t output_camera_timestamp_ns = info.timestamp_ns;
       mapped_frame_set.items[index].timestamp_ns = output_camera_timestamp_ns;
-      if (sc132_frame_retain(item.frame) != SC132_STATUS_OK) {
+      const int32_t retain_status = sc132_frame_retain(item.frame);
+      if (retain_status != SC132_STATUS_OK) {
+        failure.stage = "frame_retain";
+        failure.item_index = index;
+        failure.kind = "source_status";
+        failure.source_status = retain_status;
         throw std::runtime_error("SC frame retain failed");
       }
 
@@ -410,6 +472,8 @@ class FramePipeline::Impl {
       job.group_timestamp_domain = sc132_timestamp_domain;
       job.camera_timestamp_domain = sc132_timestamp_domain;
       job.rtsp_timestamp_domain = sc132_timestamp_domain;
+      failure.stage = "enqueue_clock";
+      failure.item_index = index;
       job.enqueue_timestamp_ns = PipelineNowNs();
       job.y_data = info.y_data;
       job.uv_data = info.uv_data;
@@ -423,37 +487,139 @@ class FramePipeline::Impl {
       job.vstride = info.vstride;
     }
     if (observed_mask != options_.camera_mask) {
+      failure.stage = "frame_set_mask";
+      failure.item_index = SC132_FRAME_SET_MAX_CAMERAS;
+      failure.kind = "mismatch";
       throw std::runtime_error("SC frame-set mask mismatch");
     }
 
     CaptureFrameSetDiagnostics(mapped_frame_set);
     RecordSourceProgress();
     if (hooks_.on_frame_set != nullptr) {
+      failure.stage = "frame_set_hook";
+      failure.item_index = SC132_FRAME_SET_MAX_CAMERAS;
       hooks_.on_frame_set(mapped_frame_set, hooks_.user);
     }
     for (uint32_t index = 0; index < frame_set.camera_count; ++index) {
+      failure.item_index = index;
       if (hooks_.before_queue_insert != nullptr) {
+        failure.stage = "before_queue_insert";
         hooks_.before_queue_insert(hooks_.user);
       }
       const int camera_id = jobs[index].channel;
-      if (!queues_[camera_id].Push(std::move(jobs[index]))) {
+      failure.stage = "queue_insert";
+      if (!queues_[camera_id].Push(std::move(jobs[index]), failure.rejection)) {
+        failure.kind = failure.rejection.kind;
         throw std::runtime_error("SC frame queue closed or full");
       }
     }
   }
 
-  void RecordFailure(int32_t error) noexcept {
-    if (error == 0) {
-      error = kErrorWorker;
-    }
+  bool TrySetFirstError(int32_t error) noexcept {
     int32_t expected = 0;
-    first_error_.compare_exchange_strong(expected, error, std::memory_order_acq_rel);
+    return first_error_.compare_exchange_strong(expected, error, std::memory_order_acq_rel);
+  }
+
+  void RecordFailure(int32_t error) noexcept {
+    TrySetFirstError(error == 0 ? kErrorWorker : error);
     g_stop_requested.store(true, std::memory_order_release);
   }
 
   void RequestFailure(int32_t error) noexcept {
     RecordFailure(error);
     BeginShutdown(true);
+  }
+
+  void RequestCallbackFailure(const sc132_frame_set_t& frame_set,
+                              const CallbackFailureContext& failure,
+                              const char* exception_kind) noexcept {
+    if (TrySetFirstError(kErrorCallback)) {
+      auto& snapshot = callback_failure_;
+      snapshot.context = failure;
+      snapshot.exception_kind = exception_kind;
+      snapshot.raw_ns = CallbackFailureRawNs();
+      snapshot.struct_size = frame_set.struct_size;
+      if (frame_set.struct_size == sizeof(frame_set)) {
+        snapshot.camera_count = frame_set.camera_count;
+        snapshot.source_generation = frame_set.reserved[SC132_GROUP_GENERATION];
+        snapshot.group_id = frame_set.group_id;
+        snapshot.group_timestamp_ns = frame_set.group_timestamp_ns;
+        if (frame_set.camera_count <= snapshot.items.size()) {
+          for (uint32_t index = 0; index < frame_set.camera_count; ++index) {
+            const auto& item = frame_set.items[index];
+            snapshot.items[index] = {item.camera_id, item.sequence, item.frame_id,
+                                     item.timestamp_ns};
+          }
+        }
+      }
+      // Publish after copying scalars: callback-owned source metadata is not
+      // valid by the time the shutdown owner reads this record.
+      callback_failure_pending_.store(true, std::memory_order_release);
+    }
+    g_stop_requested.store(true, std::memory_order_release);
+    // 异常不得跨越 C ABI；callback 不执行日志 I/O 或 blocking cleanup。
+    BeginShutdown(true);
+  }
+
+  void ReportCallbackFailure() noexcept {
+    // Early cleanup failures may race the publisher; never wait for a snapshot.
+    if (!callback_failure_pending_.exchange(false, std::memory_order_acquire)) {
+      return;
+    }
+    const auto& snapshot = callback_failure_;
+    const auto& failure = snapshot.context;
+    std::array<char, 4096> line;
+    size_t used = 0U;
+    if (!AppendDiagnostic(&line, &used,
+                          "fatal: frame_set_callback first_error=%d stage=%s kind=%s "
+                          "exception=%s pid=%ld raw_ns=%llu struct_size=%u expected_mask=0x%x",
+                          kErrorCallback, failure.stage,
+                          failure.kind != nullptr ? failure.kind : snapshot.exception_kind,
+                          snapshot.exception_kind, static_cast<long>(getpid()),
+                          static_cast<unsigned long long>(snapshot.raw_ns),
+                          snapshot.struct_size, options_.camera_mask)) {
+      return;
+    }
+    if (snapshot.struct_size == sizeof(sc132_frame_set_t) &&
+        !AppendDiagnostic(&line, &used,
+                          " source_generation=%u group_id=%llu group_ts_ns=%llu "
+                          "group_ts_domain=%s camera_count=%u",
+                          snapshot.source_generation,
+                          static_cast<unsigned long long>(snapshot.group_id),
+                          static_cast<unsigned long long>(snapshot.group_timestamp_ns),
+                          TimestampDomainName(Sc132OutputTimestampDomain(options_)),
+                          snapshot.camera_count)) {
+      return;
+    }
+    if (failure.item_index < snapshot.items.size() &&
+        !AppendDiagnostic(&line, &used, " item_index=%u", failure.item_index)) {
+      return;
+    }
+    if (failure.source_status != SC132_STATUS_OK &&
+        !AppendDiagnostic(&line, &used, " source_status=%d", failure.source_status)) {
+      return;
+    }
+    if (failure.rejection.observed &&
+        !AppendDiagnostic(&line, &used, " queue=%zu/%zu queue_full_rejects=%llu",
+                          failure.rejection.queue.size, kQueueCapacity,
+                          static_cast<unsigned long long>(failure.rejection.queue.full_rejects))) {
+      return;
+    }
+    if (snapshot.camera_count <= snapshot.items.size()) {
+      for (uint32_t index = 0; index < snapshot.camera_count; ++index) {
+        const auto& item = snapshot.items[index];
+        if (!AppendDiagnostic(&line, &used, " cam%u(seq=%llu,frame_id=%llu,camera_ts_ns=%llu)",
+                              item.camera_id, static_cast<unsigned long long>(item.sequence),
+                              static_cast<unsigned long long>(item.frame_id),
+                              static_cast<unsigned long long>(item.timestamp_ns))) {
+          return;
+        }
+      }
+    }
+    if (AppendDiagnostic(&line, &used, "%s", "\n")) {
+      (void)std::fwrite(line.data(), 1U, used, stderr);
+      (void)std::fflush(stderr);
+    }
   }
 
   void BeginShutdown(bool request_sc_stop) noexcept {
@@ -976,6 +1142,8 @@ class FramePipeline::Impl {
   std::atomic<bool> sc_stop_requested_{false};
   std::atomic<bool> quiescent_{false};
   std::atomic<int32_t> first_error_{0};
+  CallbackFailureSnapshot callback_failure_;
+  std::atomic<bool> callback_failure_pending_{false};
   std::atomic<bool> source_started_{false};
   std::atomic<uint64_t> last_source_progress_ns_{0U};
   std::atomic<uint64_t> source_frame_sets_seen_{0U};
@@ -1030,17 +1198,19 @@ size_t FramePipeline::OwnedThreadCountForTesting() const noexcept {
 #endif
 
 void FramePipeline::FrameSetCallback(const sc132_frame_set_t* frame_set, void* user) noexcept {
+  if (frame_set == nullptr || user == nullptr) {
+    return;
+  }
+  auto& impl = *static_cast<FramePipeline*>(user)->impl_;
+  CallbackFailureContext failure;
   try {
-    if (frame_set == nullptr || user == nullptr) {
-      return;
-    }
-    auto* pipeline = static_cast<FramePipeline*>(user);
-    pipeline->impl_->HandleFrameSet(*frame_set);
+    impl.HandleFrameSet(*frame_set, failure);
+  } catch (const std::bad_alloc&) {
+    impl.RequestCallbackFailure(*frame_set, failure, "bad_alloc");
+  } catch (const std::exception&) {
+    impl.RequestCallbackFailure(*frame_set, failure, "std_exception");
   } catch (...) {
-    // 异常不得跨越 C ABI；callback 只请求停止，不执行 blocking cleanup。
-    if (user != nullptr) {
-      static_cast<FramePipeline*>(user)->impl_->RequestFailure(kErrorCallback);
-    }
+    impl.RequestCallbackFailure(*frame_set, failure, "unknown_exception");
   }
 }
 
@@ -1056,6 +1226,7 @@ Sc132ShutdownResult FinishSc132ShutdownDetailed(
   result.consumer_join_ok = pipeline->Join();
   if (!result.consumer_join_ok) {
     std::cerr << "fatal: consumer join failed; preserving producer ownership\n";
+    pipeline->impl_->ReportCallbackFailure();
     return result;
   }
   result.ownership_quiescent = pipeline->IsQuiescent();
@@ -1064,6 +1235,7 @@ Sc132ShutdownResult FinishSc132ShutdownDetailed(
   result.rtsp_close_ok = rtsp->CloseReverse();
   if (!result.rtsp_close_ok) {
     std::cerr << "fatal: RTSP close failed; preserving SC132 producer ownership\n";
+    pipeline->impl_->ReportCallbackFailure();
     return result;
   }
   if (before_blocking_stop != nullptr) {
@@ -1074,6 +1246,8 @@ Sc132ShutdownResult FinishSc132ShutdownDetailed(
   sc132_stop();
   sc132_stop();
   result.sc132_cleanup_reached = true;
+  // The SC132 cleanup path waits for admitted callbacks; consumer join alone does not.
+  pipeline->impl_->ReportCallbackFailure();
   return result;
 }
 

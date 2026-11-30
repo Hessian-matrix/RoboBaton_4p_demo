@@ -37,7 +37,7 @@ typedef enum icm42670_sample_drop_policy {
 #define ICM42670_TIMESTAMP_MODE_TMST 1U
 
 /* Native paired six-axis ODR; buffer capacity is a power of two in [256,8192].
- * The kernel owns SPI/INT1. No userspace SPI backend or module loading occurs. */
+ * The kernel owns SPI/INT1. The V2 release accepts only HOST timestamp mode. */
 typedef struct icm42670_config {
   uint32_t struct_size;
   uint32_t sample_rate_hz;
@@ -71,10 +71,9 @@ typedef struct icm42670_raw_sample {
 #define ICM42670_FSYNC_TIME_VALID 4U
 #define ICM42670_FSYNC_UNRESOLVED 8U
 
-/* sample_monotonic_ns always retains the kernel CLOCK_MONOTONIC host estimate.
- * TMST mode additionally maps FIFO low16 through bounded UI transition anchors
- * to sample_raw_ns (CLOCK_MONOTONIC_RAW). Host mode leaves sample_raw_ns zero
- * and timestamp_uncertainty_ns UINT32_MAX. Neither path claims UTC precision. */
+/* sample_monotonic_ns retains the kernel CLOCK_MONOTONIC host estimate.
+ * The V2 release leaves sample_raw_ns zero and timestamp_uncertainty_ns
+ * UINT32_MAX. The host estimate does not imply physical or UTC precision. */
 typedef struct icm42670_sample {
   uint32_t struct_size;
   uint32_t session_generation;

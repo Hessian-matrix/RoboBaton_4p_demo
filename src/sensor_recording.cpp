@@ -61,6 +61,7 @@ class SensorRecording::Impl {
   int reply = 200;
   std::string state = "idle", format, storage = "runtime", path, error, outcome;
   bool complete = false, cleanup = true;
+  bool startup_mp4 = false;
   uint64_t bytes = 0, dropped = 0, free_bytes = 0;
   uint64_t dropped_frames = 0;
   std::atomic<bool> saving{false};
@@ -91,6 +92,7 @@ class SensorRecording::Impl {
     bag = input_bag; mp4 = input_mp4; adopted = true;
     std::lock_guard<std::mutex> lock(state_mutex);
     id = next_id; path = input_path; format = mp4 ? "mp4" : "rosbag";
+    startup_mp4 = input_mp4 != nullptr;
     state = "recording"; started_ms = NowMs(); saving.store(true);
   }
   void Submit(const RecordingCommand& input) {
@@ -107,13 +109,15 @@ class SensorRecording::Impl {
           (input.frame_skip && input.drop_min_interval != 2) ||
           (input.format == 2 && (!Mp4Available() || input.frame_skip))) return;
       state = "starting";
+      startup_mp4 = false;
       path.clear(); error.clear(); outcome.clear(); complete = false; cleanup = true;
       format = input.format == 1 ? "rosbag" : "mp4";
       storage = input.storage ? "tf" : "runtime";
       bytes = dropped = dropped_frames = free_bytes = 0;
       started_ms = ended_ms = 0;
     } else {
-      if (state != "recording") { reply = 409; return; }
+      // Startup MP4 requires final IMU producer health from application shutdown.
+      if (state != "recording" || startup_mp4) { reply = 409; return; }
       state = "stopping";
     }
     reply = 202; busy = true; command = input; pending = true; wake.notify_one();
@@ -136,7 +140,8 @@ class SensorRecording::Impl {
         << "\",\"dropped_groups\":\"" << dropped << "\",\"dropped_frames\":\"" << dropped_frames << "\",\"free_bytes\":\"" << free_bytes
         << "\",\"can_start\":" << (ready && !closing && !busy && cleanup && state != "recording" ? "true" : "false")
         << ",\"mp4_available\":" << (Mp4Available() ? "true" : "false")
-        << ",\"health_scope\":\"callback_window\"}";
+        << ",\"health_scope\":" << Quote(startup_mp4 ? "producer_session" :
+                                           (format == "mp4" ? "callback_window" : "")) << '}';
     return out.str();
   }
   void Start(const RecordingCommand& input) {

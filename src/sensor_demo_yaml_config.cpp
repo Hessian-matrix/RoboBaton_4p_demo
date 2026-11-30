@@ -201,8 +201,6 @@ std::string DefaultSensorDemoYamlConfigText() {
          << "  height: " << defaults.height << "\n"
          << "  fps: " << defaults.fps << "\n"
          << "  rotate: " << defaults.rotate_degrees << "\n"
-         << "  # Estimated midpoint timestamps; explicit YAML overrides SC132_TEST_EXPOSURE_MIDPOINT.\n"
-         << "  test_exposure_midpoint: false\n"
          << "  # Manual calibration exposure in microseconds; ignored while auto_exposure is true.\n"
          << "  auto_exposure: true\n"
          << "  exposure_time_us: " << defaults.exposure_time_us << "\n"
@@ -275,13 +273,13 @@ bool ApplyYamlConfigValue(const std::string& key, const std::string& value,
                           Options* options, SensorDemoYamlConfigState* state) {
   const std::string name = "sensor_config." + key;
   if (key == "camera_timestamp_path") {
-    if (value != "observer" && value != "official")
-      throw std::invalid_argument("camera_timestamp_path must be observer or official");
+    if (value != "official")
+      throw std::invalid_argument("camera_timestamp_path must be official");
     options->camera_timestamp_path = value;
   } else if (key == "imu_timestamp_mode") {
-    if (value != "host" && value != "tmst")
-      throw std::invalid_argument("imu_timestamp_mode must be host or tmst");
-    options->imu_timestamp_mode = value == "tmst" ? ICM42670_TIMESTAMP_MODE_TMST : ICM42670_TIMESTAMP_MODE_HOST;
+    if (value != "host")
+      throw std::invalid_argument("imu_timestamp_mode must be host");
+    options->imu_timestamp_mode = ICM42670_TIMESTAMP_MODE_HOST;
   } else if (key == "camera.width") {
     const int width = ParseInt(value, name.c_str());
     options->width = width;
@@ -293,7 +291,9 @@ bool ApplyYamlConfigValue(const std::string& key, const std::string& value,
   } else if (key == "camera.rotate") {
     options->rotate_degrees = ParseInt(value, name.c_str());
   } else if (key == "camera.test_exposure_midpoint") {
-    options->test_exposure_midpoint = ParseBool(value, name.c_str());
+    if (ParseBool(value, name.c_str())) {
+      throw std::invalid_argument("camera.test_exposure_midpoint must be false");
+    }
   } else if (key == "rtsp.enabled") {
     options->rtsp_enabled = ParseBool(value, name.c_str());
   } else if (key == "web.enabled") {

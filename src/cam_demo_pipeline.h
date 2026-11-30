@@ -15,6 +15,9 @@ extern "C" {
 namespace robobaton_demo {
 
 class MediaChannels;
+struct Sc132ShutdownResult;
+using Sc132BeforeBlockingStopHook = void (*)(const Sc132ShutdownResult& result,
+                                            void* user) noexcept;
 
 struct PipelineHooks {
   void (*on_frame_set)(const sc132_frame_set_t& frame_set, void* user) = nullptr;
@@ -62,6 +65,9 @@ class FramePipeline {
   class Impl;
   std::unique_ptr<Impl> impl_;
 
+  friend Sc132ShutdownResult FinishSc132ShutdownDetailed(
+      FramePipeline*, MediaChannels*, Sc132BeforeBlockingStopHook, void*) noexcept;
+
   static void FrameSetCallback(const sc132_frame_set_t* frame_set, void* user) noexcept;
 };
 
@@ -72,9 +78,6 @@ struct Sc132ShutdownResult {
   bool sc132_cleanup_reached = false;
   bool ownership_quiescent = false;
 };
-
-using Sc132BeforeBlockingStopHook = void (*)(const Sc132ShutdownResult& result,
-                                             void* user) noexcept;
 
 Sc132ShutdownResult FinishSc132ShutdownDetailed(
     FramePipeline* pipeline, MediaChannels* rtsp,

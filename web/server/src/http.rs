@@ -46,6 +46,7 @@ async fn route(s:Arc<Service>,req:Request<Incoming>,local:SocketAddr)->Result<Re
         "/api/v1/status"=>{require("GET")?;let bits=s.source_bits.load(Ordering::Relaxed);let at=s.source_at.load(Ordering::Acquire);let stale=at==0||s.now().saturating_sub(at)>500_000_000;
             let mut result=json!({"application_session_id":s.config.generation.to_string(),"telemetry":s.telemetry.state(),"rtsp":if !s.config.rtsp_enabled{"disabled"}else if stale{"stale"}else if bits&16!=0{"degraded"}else{"enabled"}});
             for(i,key)in ["capture","encoding","saving"].into_iter().enumerate(){result[key]=(if stale{"stale"}else if bits&8!=0{"degraded"}else if bits&(1<<i)!=0{"flowing"}else{"idle"}).into();}
+            result["video_admission"]=json!(s.media.admission());
             result["cameras"]=s.media.cameras().into_iter().map(|c|json!({"camera_id":c.camera_id,"web":c.web,"ipc_drops":c.ipc_drops.saturating_add(s.video_drops[c.camera_id].load(Ordering::Relaxed)).to_string(),"preview_queue":c.preview_queue})).collect::<Vec<_>>().into();Ok(json_response(result))},
         "/api/v1/imu/events"=>{require("GET")?;let events=s.telemetry.subscribe()?;let mut r=Response::new(Events(events).boxed_unsync());r.headers_mut().insert("Content-Type","text/event-stream".parse().unwrap());r.headers_mut().insert("X-Accel-Buffering","no".parse().unwrap());Ok(r)},
         "/api/v1/recording"=>{

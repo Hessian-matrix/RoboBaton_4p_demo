@@ -145,6 +145,10 @@ class Source {
   ~Source() { Stop(); }
   void Start() {
     RefuseExistingOwners();
+    if (setenv("SC132_TIMESTAMP_PATH", "official", 1) != 0 ||
+        unsetenv("SC132_TEST_EXPOSURE_MIDPOINT") != 0) {
+      throw std::runtime_error("configure SC132 release timestamps failed");
+    }
     CheckCodec(sc132_set_fps(30), "sc132_set_fps");
     // Same 90-degree mounting compensation as the installed non-ROS demos.
     CheckCodec(sc132_set_output_rotation(90), "sc132_set_output_rotation");

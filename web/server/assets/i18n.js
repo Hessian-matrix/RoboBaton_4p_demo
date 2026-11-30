@@ -151,6 +151,7 @@ const i18n = (() => {
     "命令结果不确定，正在查询设备确认。请勿盲目重试；录制可能仍在运行。": "Command outcome uncertain; querying the device for confirmation. Do not blindly retry; recording may still be running.",
     "等待设备确认命令；收到确认后继续查询实际录制状态。": "Waiting for the device to acknowledge the command; actual recording status will then be queried.",
     "设备正在排空写入队列、关闭文件或完成 MP4 封装。请等待最终结果，不要断电。": "The device is draining write queues, closing files, or finalizing MP4 files. Wait for the final result; do not disconnect power.",
+    "启动时自动录制的 MP4 需要正常退出应用才能完成；不能从网页停止。": "Startup MP4 recording cannot be stopped from this page. Shut down the application normally to finalize it.",
     "等待设备实时录制状态；不会使用过期数据执行控制。": "Waiting for live recording status from the device; stale data will not be used to control recording.",
     "已丢弃编码帧数": "Dropped encoded frames",
     "{format} / TF 卡": "{format} / TF card",

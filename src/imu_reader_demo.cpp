@@ -411,9 +411,8 @@ ImuConsumerOptions ParseCommandLine(int argc, char** argv, uint32_t* print_rate_
           ? ICM42670_SAMPLE_DROP_POLICY_STRICT : ICM42670_SAMPLE_DROP_POLICY_ALLOW_COUNTED;
     } else if (argument == "--imu-timestamp-mode") {
       const auto mode = RequireValue(argc, argv, &index, "--imu-timestamp-mode");
-      if (mode != "host" && mode != "tmst")
-        throw std::invalid_argument("--imu-timestamp-mode must be host or tmst");
-      options.timestamp_mode = mode == "tmst" ? ICM42670_TIMESTAMP_MODE_TMST : ICM42670_TIMESTAMP_MODE_HOST;
+      if (mode != "host")
+        throw std::invalid_argument("--imu-timestamp-mode must be host");
     } else if (argument == "--imu-fsync-diagnostics") {
       const auto value = RequireValue(argc, argv, &index, "--imu-fsync-diagnostics");
       if (value != "on" && value != "off")
@@ -432,7 +431,7 @@ ImuConsumerOptions ParseCommandLine(int argc, char** argv, uint32_t* print_rate_
                 << robobaton_demo::kDefaultImuSampleRateHz << "\n"
                 << "  --count N Request STOP after N consumed samples, then drain the complete cohort; 0 runs until signal\n"
                 << "  --sample-drop-policy <allow-counted|strict> Invalid six-axis payload policy, default allow-counted\n"
-                << "  --imu-timestamp-mode <host|tmst> Kernel IIO timestamp mode, default host\n"
+                << "  --imu-timestamp-mode <host> Kernel IIO timestamp mode\n"
                 << "  --imu-fsync-diagnostics <on|off> Independent FSYNC diagnostics, default on\n"
                 << "  --print-rate-hz HZ Terminal sample output rate, default min(sample-rate-hz, 10); 0 disables samples, not final health\n"
                 << "  --print-metrics Include metrics diagnostics section in each output record, default off\n";

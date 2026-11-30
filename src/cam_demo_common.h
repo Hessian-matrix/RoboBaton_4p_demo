@@ -97,8 +97,6 @@ struct Options {
   std::string camera_timestamp_path = "official";
   uint32_t imu_timestamp_mode = ICM42670_TIMESTAMP_MODE_HOST;
   bool imu_fsync_diagnostics = true;
-  // Unset preserves the library's environment setting; explicit YAML overrides it.
-  std::optional<bool> test_exposure_midpoint;
   bool auto_exposure = true;
   uint32_t exposure_time_us = 2000U;
   uint32_t imu_sample_rate_hz = kDefaultImuSampleRateHz;

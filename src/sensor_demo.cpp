@@ -601,12 +601,7 @@ int main(int argc, char** argv) {
     g_stop_requested.store(false, std::memory_order_release);
 
     options = ParseSensorDemoCommandLine(argc, argv);
-    // Apply before any worker starts; libsc132 reads the switch at capture startup.
-    if (options.test_exposure_midpoint.has_value() &&
-        setenv("SC132_TEST_EXPOSURE_MIDPOINT",
-               *options.test_exposure_midpoint ? "1" : "0", 1) != 0) {
-      throw std::runtime_error("set SC132_TEST_EXPOSURE_MIDPOINT failed");
-    }
+    ConfigureSc132TriggerMode(options);
     if (setenv("SC132_AUTO_EXPOSURE", options.auto_exposure ? "1" : "0", 1) != 0 ||
         setenv("SC132_EXPOSURE_TIME_US", std::to_string(options.exposure_time_us).c_str(), 1) != 0) {
       throw std::runtime_error("set SC132 exposure configuration failed");
@@ -742,7 +737,6 @@ int main(int argc, char** argv) {
             static_cast<uint32_t>(InternalRotateDegrees(options))) != SC132_STATUS_OK) {
       throw std::runtime_error("sc132_set_output_rotation failed");
     }
-    ConfigureSc132TriggerMode(options);
     ConfigureSc132SensorProfile(options);
 
     pipeline_hooks_user.sessions = sessions.get();
