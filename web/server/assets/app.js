@@ -13,13 +13,19 @@ async function receiveOffer(pc, sourceProfile) {
     width: info.width, height: info.height, bitrate: info.bitrate_bps, framerate: info.fps
   } });
   if (!capability.supported) throw Object.assign(new Error('浏览器不支持源 H.264 {profile}'), { translation: { source: '浏览器不支持源 H.264 {profile}', params: { profile: sourceProfile } } });
-  // Only raise a native offer's matching profile after checking the actual source.
-  // The encoded SPS and server-side receiver validation remain unchanged.
+  // RFC 6184 Table 5: Main is 4D/0x0x0000, not every 4D constraint byte.
+  // Keep native constraints; only the level changes after checking the actual SPS.
+  const sourcePrefix = sourceProfile.slice(0, 4);
   let matched = false;
   offer.sdp = offer.sdp.replace(/^a=fmtp:\d+ [^\r\n]+/gm, line => {
     const profile = /(?:^|[; ])profile-level-id=([0-9a-f]{6})(?:;|$)/i.exec(line);
-    if (!profile || profile[1].slice(0, 4).toLowerCase() !== sourceProfile.slice(0, 4) || !/(?:^|[; ])packetization-mode=1(?:;|$)/.test(line)) return line;
-    matched = true; return line.replace(/profile-level-id=[0-9a-f]{6}/i, `profile-level-id=${sourceProfile}`);
+    if (!profile || !/(?:^|[; ])packetization-mode=1(?:;|$)/.test(line)) return line;
+    const nativePrefix = profile[1].slice(0, 4);
+    const equivalentMain = /^4d[0145]0$/i.test(nativePrefix) && /^4d[0145]0$/.test(sourcePrefix)
+      // At level_idc 11, constraint_set3_flag distinguishes Level 1b from 1.1.
+      && (sourceProfile.slice(4) !== '0b' || (parseInt(nativePrefix, 16) & 0x10) === (parseInt(sourcePrefix, 16) & 0x10));
+    if (nativePrefix.toLowerCase() !== sourcePrefix && !equivalentMain) return line;
+    matched = true; return line.replace(/profile-level-id=[0-9a-f]{6}/i, `profile-level-id=${nativePrefix}${sourceProfile.slice(4)}`);
   });
   if (!matched) throw Object.assign(new Error('浏览器没有源 H.264 {profile} 的原生接收格式'), { translation: { source: '浏览器没有源 H.264 {profile} 的原生接收格式', params: { profile: sourceProfile } } });
   return offer;
@@ -33,13 +39,25 @@ class Camera {
     this.video = document.createElement('video'); this.video.autoplay = true; this.video.muted = true; this.video.playsInline = true;
     this.surface = document.createElement('div'); this.surface.className = 'camera-image'; this.surface.tabIndex = 0;
     this.surface.setAttribute('role', 'button'); this.surface.setAttribute('aria-pressed', 'false');
-    i18n.attribute(this.surface, 'aria-label', 'CAM{camera} 实时视频，双击或按 Enter / 空格放大、还原，Esc 返回网格', { camera: config.camera_id + 1 });
-    i18n.attribute(this.surface, 'title', '双击放大 / 还原 · Esc 返回网格');
-    this.surface.ondblclick = () => this.setExpanded(!this.root.classList.contains('expanded'));
-    this.surface.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); if (!event.repeat) this.setExpanded(!this.root.classList.contains('expanded')); } };
+    const touch = window.matchMedia?.('(pointer: coarse)').matches;
+    i18n.attribute(this.surface, 'aria-label', touch ? 'CAM{camera} 实时视频，轻触放大或还原' : 'CAM{camera} 实时视频，双击或按 Enter / 空格放大、还原，Esc 返回网格', { camera: config.camera_id + 1 });
+    i18n.attribute(this.surface, 'title', touch ? '轻触放大或还原' : '双击放大 / 还原 · Esc 返回网格');
+    const toggle = () => this.setExpanded(!this.root.classList.contains('expanded'));
+    if (touch) this.surface.onclick = toggle;
+    else this.surface.ondblclick = toggle;
+    this.surface.onkeydown = event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      if (!event.repeat) toggle();
+    };
+    this.root.onfocusout = event => {
+      if (event.relatedTarget && !this.root.contains(event.relatedTarget)) this.setExpanded(false);
+    };
     this.play = document.createElement('button'); this.play.className = 'play'; this.play.hidden = true; text(this.play, '点击播放'); this.play.onclick = () => this.startPlayback();
     this.diag = document.createElement('div'); this.diag.className = 'diagnostics'; text(this.diag, 'decoder: unknown');
-    this.surface.append(this.video, title); this.root.append(this.surface, this.status, this.play, this.diag); $('cameras').append(this.root);
+    const bar = document.createElement('div'); bar.className = 'camera-bar';
+    bar.append(title, this.status);
+    this.surface.append(this.video); this.root.append(bar, this.surface, this.play, this.diag); $('cameras').append(this.root);
     if (!config.enabled) { text(this.status, '未启用'); return; }
     if (state.info.codec !== 'h264') { text(this.status, 'Web 视频仅支持 H.264'); return; }
     this.active = true; this.connect();
@@ -55,6 +73,7 @@ class Camera {
     if (this.pc) { this.pc.onconnectionstatechange = null; this.pc.close(); } this.pc = null;
     if (this.location) fetch(this.location, { method: 'DELETE', keepalive: true }).catch(() => {});
     this.location = null; this.video.srcObject = null; this.play.hidden = true;
+    this.root.setAttribute('data-playing', 'false');
   }
   retry(reason) {
     if (!this.active || state.closed || this.timer) return;
@@ -106,7 +125,11 @@ class Camera {
     try { const reports = await pc.getStats(); if (this.pc !== pc) return;
       reports.forEach(report => { if (report.type !== 'inbound-rtp' || report.kind !== 'video') return;
         const frames = report.framesDecoded || 0; const now = performance.now();
-        if (frames > this.lastFrames) { this.progressAt = now; this.lastFrames = frames; text(this.status, '播放中'); }
+        if (frames > this.lastFrames) {
+          if (!this.lastFrames) this.root.setAttribute('data-playing', 'true');
+          this.progressAt = now; this.lastFrames = frames;
+          if (this.play.hidden) text(this.status, '播放中');
+        }
         const decoder = report.decoderImplementation || 'unknown';
         text(this.diag, `decoded ${frames} · ${report.framesPerSecond ?? '—'} fps · lost ${report.packetsLost ?? '—'} · decoder: ${decoder}`);
       });
@@ -203,6 +226,19 @@ async function poll() {
   } catch { text($('connection'), '设备连接中断'); dashboard.update(state, null); }
   await Promise.all(state.cameras.map(camera => camera.stats())); setTimeout(poll, 1000);
 }
+const gridFill = $('grid-fill');
+gridFill.onclick = () => {
+  const fill = gridFill.getAttribute('aria-pressed') !== 'true';
+  gridFill.setAttribute('aria-pressed', String(fill));
+  $('cameras').classList.toggle('fill', fill);
+};
+// 仅在进入横屏时回到四路，不因地址栏伸缩重置滚动或重连视频。
+window.matchMedia?.('(orientation: landscape)').addEventListener('change', event => {
+  if (!event.matches || !window.matchMedia('(max-width: 1100px) and (max-height: 560px)').matches) return;
+  if (document.activeElement?.matches('input, select')) return;
+  state.cameras.forEach(camera => camera.setExpanded(false));
+  window.scrollTo(0, 0);
+});
 function closePage() { state.closed = true; if (state.events) state.events.close(); state.attitude?.close(); state.recording?.close(); state.cameras.forEach(camera => camera.cleanup()); }
 window.addEventListener('pagehide', closePage); window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 document.addEventListener('keydown', event => {
@@ -212,5 +248,7 @@ document.addEventListener('keydown', event => {
   text($('composition'), `${state.info.version} · ${state.info.webrtc_stack} ${state.info.webrtc_version}`); text($('video-config'), `${state.info.width}×${state.info.height} / ${state.info.fps} fps / ${state.info.codec.toUpperCase()}`);
   state.attitude = new AttitudeView();
   state.recording = new RecordingView(); state.recording.poll();
+  // 宽幅视频需要更宽的窗口才适合四路横排。
+  $('cameras').classList.toggle('wide-source', state.info.width / state.info.height > 1.5);
   state.cameras = state.info.cameras.map(config => new Camera(config)); openIMU(); requestAnimationFrame(render); poll();
 } catch (error) { $('fatal').hidden = false; text($('fatal'), error.message); text($('connection'), '设备不可用'); } })();

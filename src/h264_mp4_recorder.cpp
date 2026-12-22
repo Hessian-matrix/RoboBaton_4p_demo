@@ -3,6 +3,8 @@
 
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -44,8 +46,6 @@ constexpr size_t kImuQueueCapacity = 8192U;
 constexpr size_t kImuWriteBatch = 256U;
 constexpr uint64_t kMaxEncodedFrameBytes = 64U * 1024U * 1024U;
 constexpr uint32_t kFfmpegRemuxBaseTimeoutMs = 30000U;
-constexpr uint32_t kFfmpegRemuxMaxTimeoutMs = 300000U;
-constexpr uint64_t kFfmpegRemuxMinimumBytesPerSecond = 5U * 1024U * 1024U;
 constexpr uint32_t kFfmpegTerminateGraceMs = 2000U;
 constexpr const char* kSessionSchema = "robobaton_h264_mp4_session_v1";
 constexpr const char* kReceiptSchema =
@@ -304,16 +304,6 @@ fs::path ResolveH264Mp4OutputPath(const fs::path& requested_path) {
   throw std::runtime_error("no available timestamped H264 MP4 output directory");
 }
 
-uint32_t RemuxTimeoutForBytes(uint64_t raw_bytes) noexcept {
-  const uint64_t seconds = raw_bytes / kFfmpegRemuxMinimumBytesPerSecond +
-      (raw_bytes % kFfmpegRemuxMinimumBytesPerSecond != 0U ? 1U : 0U);
-  const uint64_t maximum_seconds =
-      (kFfmpegRemuxMaxTimeoutMs - kFfmpegRemuxBaseTimeoutMs) / 1000U;
-  const uint64_t bounded_seconds = std::min(seconds, maximum_seconds);
-  return kFfmpegRemuxBaseTimeoutMs +
-         static_cast<uint32_t>(bounded_seconds * 1000U);
-}
-
 bool FsyncFile(const fs::path& path, std::string* error) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
@@ -526,9 +516,9 @@ int WaitForProcessWithDeadline(pid_t pid, const fs::path& log_path,
   return 0;
 }
 
-int RunProcess(const std::vector<std::string>& arguments, const fs::path& log_path,
-               uint32_t timeout_ms, uint32_t terminate_grace_ms,
-               bool capture_stdout, std::string* error) {
+// X5 的 FFmpeg 只有 file 协议。通过 /proc/self/fd/3 读取匿名管道，stdin 仍与终端隔离。
+pid_t SpawnProcess(const std::vector<std::string>& arguments, const fs::path& log_path,
+                   int input_fd, std::string* error) {
   if (arguments.empty()) {
     if (error != nullptr) *error = "empty process arguments";
     return -1;
@@ -560,16 +550,12 @@ int RunProcess(const std::vector<std::string>& arguments, const fs::path& log_pa
     if (error != nullptr) *error = "prepare child process group failed";
     return -1;
   }
-  int log_fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  // 子进程不要继承调试终端的 stdin；后台进程组读终端会被停住，导致 Ctrl-C 后回收卡住。
-  int null_fd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
-  if (log_fd < 0 || null_fd < 0 ||
-      posix_spawn_file_actions_adddup2(&actions, null_fd, STDIN_FILENO) != 0 ||
-      posix_spawn_file_actions_adddup2(
-          &actions, capture_stdout ? log_fd : null_fd, STDOUT_FILENO) != 0 ||
-      posix_spawn_file_actions_adddup2(&actions, log_fd, STDERR_FILENO) != 0) {
-    if (log_fd >= 0) (void)::close(log_fd);
-    if (null_fd >= 0) (void)::close(null_fd);
+  if (posix_spawn_file_actions_adddup2(&actions, input_fd, 3) != 0 ||
+      posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0 ||
+      posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, log_path.c_str(),
+                                      O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644) != 0 ||
+      posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDOUT_FILENO) != 0 ||
+      posix_spawn_file_actions_addclosefrom_np(&actions, 4) != 0) {
     (void)posix_spawnattr_destroy(&attributes);
     (void)posix_spawn_file_actions_destroy(&actions);
     if (error != nullptr) *error = "prepare child process stdio failed";
@@ -580,17 +566,106 @@ int RunProcess(const std::vector<std::string>& arguments, const fs::path& log_pa
                                        &attributes, argv.data(), environ);
   (void)posix_spawnattr_destroy(&attributes);
   (void)posix_spawn_file_actions_destroy(&actions);
-  (void)::close(log_fd);
-  (void)::close(null_fd);
   if (spawn_result != 0) {
     if (error != nullptr) *error = "posix_spawn child process failed: " +
                                   std::string(std::strerror(spawn_result));
     return -1;
   }
-  const std::string process_name = fs::path(arguments[0]).filename().string();
-  return WaitForProcessWithDeadline(pid, log_path, timeout_ms,
-                                    terminate_grace_ms, process_name, error);
+  return pid;
 }
+
+struct StreamChild {
+  pid_t pid = -1;
+  int input = -1;
+
+  bool Start(const std::vector<std::string>& args, const fs::path& log, std::string* error) {
+    int ends[2];
+    if (::pipe2(ends, O_CLOEXEC) != 0) return false;
+    if (::fcntl(ends[1], F_SETFL, O_NONBLOCK) == 0) {
+      pid = SpawnProcess(args, log, ends[0], error);
+    }
+    ::close(ends[0]);
+    if (pid < 0) {
+      ::close(ends[1]);
+      return false;
+    }
+    input = ends[1];
+    return true;
+  }
+
+  bool Close() noexcept {
+    return input < 0 || ::close(std::exchange(input, -1)) == 0;
+  }
+
+  // 每条管道只有一个写入者；读端停滞时限制单次推送的等待时间。
+  bool Write(const uint8_t* bytes, size_t size) const noexcept {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    size_t sent = 0;
+    while (sent < size) {
+      const ssize_t n = ::write(input, bytes + sent, size - sent);
+      if (n > 0) {
+        sent += static_cast<size_t>(n);
+        continue;
+      }
+      if (n == 0 || (errno != EAGAIN && errno != EINTR)) return false;
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+      if (left.count() <= 0) return false;
+      pollfd fd{input, POLLOUT, 0};
+      const int ready = ::poll(&fd, 1, static_cast<int>(left.count()));
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready <= 0 || !(fd.revents & POLLOUT)) return false;
+    }
+    return true;
+  }
+};
+
+struct LiveMux {
+  StreamChild writer;
+  StreamChild probe;
+  std::thread reader;
+  std::atomic<bool> sealed{false};
+  bool verified_input = false;
+
+  // 仅跟读本路已写入的临时文件。不能把录制中的暂时 EOF 当成最终 EOF。
+  bool FeedProbe(const fs::path& path) noexcept {
+    int fd;
+    for (;;) {
+      const bool final = sealed.load();
+      fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      if (fd >= 0) break;
+      if (errno != ENOENT || final) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    struct stat opened{};
+    bool ok = ::fstat(fd, &opened) == 0 && S_ISREG(opened.st_mode);
+    std::array<uint8_t, 65536> buffer;
+    off_t offset = 0;
+    while (ok) {
+      const bool final = sealed.load();
+      const ssize_t n = ::read(fd, buffer.data(), buffer.size());
+      if (n > 0) {
+        ok = probe.Write(buffer.data(), static_cast<size_t>(n));
+        offset += n;
+      } else if (n < 0) {
+        if (errno != EINTR) ok = false;
+      } else if (final) {
+        // FFmpeg 分片输出必须有完整的 mfro 尾盒；截断、替换和空文件拒绝发布。
+        struct stat current{};
+        uint8_t trailer[16];
+        ok = ::lstat(path.c_str(), &current) == 0 && current.st_dev == opened.st_dev &&
+             current.st_ino == opened.st_ino && current.st_size == offset && offset >= 16 &&
+             ::pread(fd, trailer, sizeof(trailer), offset - 16) == 16 &&
+             std::memcmp(trailer, "\0\0\0\020mfro", 8) == 0;
+        break;
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+    }
+    ::close(fd);
+    return ok;
+  }
+};
 
 bool ParseSingleFrameCount(const fs::path& path, uint64_t* count) {
   if (count == nullptr) return false;
@@ -688,14 +763,11 @@ class H264Mp4Recorder::Impl {
       for (int camera_id = 0; camera_id < kMaxChannels; ++camera_id) {
         resync_required_[camera_id] = true;
         if (!CameraEnabled(camera_mask_, camera_id)) continue;
-        raw_files_[camera_id].open(
-            staging_path_ / ("camera" + std::to_string(camera_id) + ".h264"),
-            std::ios::binary | std::ios::trunc);
         timestamp_files_[camera_id].open(
             staging_path_ /
                 ("camera" + std::to_string(camera_id) + "_timestamps.csv"),
             std::ios::trunc);
-        if (!raw_files_[camera_id] || !timestamp_files_[camera_id]) {
+        if (!timestamp_files_[camera_id]) {
           throw std::runtime_error("open H264 camera output failed");
         }
         timestamp_files_[camera_id]
@@ -909,16 +981,8 @@ class H264Mp4Recorder::Impl {
       SetFatalLocked("close H264 MP4 outputs failed");
     }
 
-    bool remux_ok = outputs_closed;
-    if (outputs_closed) {
-      for (int camera_id = 0; camera_id < kMaxChannels; ++camera_id) {
-        if (!CameraEnabled(camera_mask_, camera_id)) continue;
-        if (written_by_camera_[camera_id] == 0U ||
-            !RemuxCamera(camera_id)) {
-          remux_ok = false;
-        }
-      }
-    }
+    // 即使侧写文件关闭失败也必须回收所有子进程。
+    const bool remux_ok = FinishLiveOutputs() && outputs_closed;
 
     H264Mp4FinishResult result;
     H264Mp4RecorderStats stats;
@@ -1156,10 +1220,6 @@ class H264Mp4Recorder::Impl {
     }
   }
 
-  uint32_t RemuxTimeoutForBytesForTest(uint64_t raw_bytes) const noexcept {
-    return RemuxTimeoutForBytes(raw_bytes);
-  }
-
   void FailPublicationReceiptAfterRenameForTest() noexcept {
     std::lock_guard<RealtimeMutex> lock(mutex_);
     fail_receipt_after_rename_ = true;
@@ -1269,6 +1329,15 @@ class H264Mp4Recorder::Impl {
   }
 
   void WorkerEntry() noexcept {
+    // 管道断开时仅让当前写线程收到 EPIPE，不改变采集进程的全局信号处理。
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &blocked, nullptr) != 0) {
+      std::lock_guard<RealtimeMutex> lock(mutex_);
+      SetFatalLocked("block SIGPIPE for MP4 writer failed");
+      return;
+    }
     while (true) {
       EncodedJob frame;
       std::array<OutputImuSample, kImuWriteBatch> imu_batch{};
@@ -1293,6 +1362,7 @@ class H264Mp4Recorder::Impl {
           frame = std::move(encoded_queue_.front());
           encoded_queue_.pop_front();
           RemoveQueuedBytesLocked(queued_bytes);
+          stats_.encoded_inflight_bytes = queued_bytes;
           have_frame = true;
         }
         while (imu_count < imu_batch.size() && !imu_queue_.empty()) {
@@ -1320,6 +1390,7 @@ class H264Mp4Recorder::Impl {
 
       if (have_frame && !WriteEncodedFrame(frame)) {
         std::lock_guard<RealtimeMutex> lock(mutex_);
+        stats_.encoded_inflight_bytes = 0;
         DropEncodedFrameLocked(frame.camera_id, false, false);
         SetFatalLocked("write encoded H264 stream failed");
         continue;
@@ -1337,21 +1408,62 @@ class H264Mp4Recorder::Impl {
     }
   }
 
+  bool StartLiveMux(const EncodedJob& first) {
+    const std::string prefix = "camera" + std::to_string(first.camera_id);
+    const auto log = staging_path_ / (prefix + "_ffmpeg.log");
+    const std::vector<std::string> args = {
+        ffmpeg_path_, "-nostdin", "-v", "error", "-xerror", "-fflags", "+genpts",
+        "-r", std::to_string(fps_), "-f", "h264", "-probesize", "32768",
+        "-analyzeduration", "100000", "-seekable", "0", "-i", "/proc/self/fd/3",
+        "-an", "-c:v", "copy", "-movflags",
+        "use_metadata_tags+empty_moov+default_base_moof+frag_keyframe",
+        "-frag_duration", "1000000", "-flush_packets", "1",
+        "-metadata", "start_abs_timestamp_ns=" + std::to_string(first.timestamp_ns),
+        "-metadata", "timestamp_index=" + prefix + "_timestamps.csv",
+        "-metadata", "frame_rate=" + std::to_string(fps_), "-f", "mp4", "-n",
+        (staging_path_ / ("." + prefix + ".mp4.tmp")).string()};
+    auto& mux = muxes_[first.camera_id];
+    const auto movie = staging_path_ / ("." + prefix + ".mp4.tmp");
+    const auto probe_log = staging_path_ / (prefix + "_ffprobe.log");
+    const std::vector<std::string> probe_args = {
+        ffprobe_path_, "-v", "error", "-seekable", "0", "-select_streams", "v:0", "-count_frames",
+        "-show_entries", "stream=nb_read_frames", "-of",
+        "default=noprint_wrappers=1:nokey=1", "/proc/self/fd/3"};
+    std::string error;
+    if (!mux.writer.Start(args, log, &error) || !mux.probe.Start(probe_args, probe_log, &error)) {
+      std::lock_guard<RealtimeMutex> lock(mutex_);
+      SetFatalLocked(error.empty() ? "start MP4 pipeline failed" : error);
+      return false;
+    }
+    try {
+      // 继承写线程的 SIGPIPE 屏蔽。核对端的背压不占用采集或写入锁。
+      mux.reader = std::thread([this, &mux, movie] {
+        const bool fed = mux.FeedProbe(movie);
+        mux.verified_input = mux.probe.Close() && fed;
+        if (!mux.verified_input && !mux.sealed.load()) {
+          std::lock_guard<RealtimeMutex> lock(mutex_);
+          SetFatalLocked("MP4 verification stream failed");
+        }
+      });
+    } catch (const std::system_error&) {
+      mux.probe.Close();
+      return false;
+    }
+    return true;
+  }
+
   bool WriteEncodedFrame(const EncodedJob& job) {
-    std::ofstream& raw = raw_files_[job.camera_id];
+    auto& mux = muxes_[job.camera_id];
+    if (mux.writer.pid < 0 && !StartLiveMux(job)) return false;
+    if (!mux.writer.Write(job.payload.data(), job.payload.size())) return false;
     std::ofstream& timestamps = timestamp_files_[job.camera_id];
-    raw.write(reinterpret_cast<const char*>(job.payload.data()),
-              static_cast<std::streamsize>(job.payload.size()));
-    if (!raw) return false;
     const uint64_t frame_index = written_by_camera_[job.camera_id];
     timestamps << frame_index << ',' << job.timestamp_ns << ','
                << (job.key_frame ? 1 : 0) << ',' << job.payload.size() << '\n';
     if (!timestamps) return false;
-    if (first_timestamp_by_camera_[job.camera_id] == 0U) {
-      first_timestamp_by_camera_[job.camera_id] = job.timestamp_ns;
-    }
     ++written_by_camera_[job.camera_id];
     std::lock_guard<RealtimeMutex> lock(mutex_);
+    stats_.encoded_inflight_bytes = 0;
     ++stats_.encoded_frames_written;
     ++stats_.encoded_frames_written_by_camera[job.camera_id];
     stats_.encoded_bytes_written += job.payload.size();
@@ -1361,12 +1473,7 @@ class H264Mp4Recorder::Impl {
   bool CloseOutputs() noexcept {
     bool success = true;
     for (int camera_id = 0; camera_id < kMaxChannels; ++camera_id) {
-      if (raw_files_[camera_id].is_open()) {
-        raw_files_[camera_id].flush();
-        success = static_cast<bool>(raw_files_[camera_id]) && success;
-        raw_files_[camera_id].close();
-        success = static_cast<bool>(raw_files_[camera_id]) && success;
-      }
+      if (!muxes_[camera_id].writer.Close()) success = false;
       if (timestamp_files_[camera_id].is_open()) {
         timestamp_files_[camera_id].flush();
         success = static_cast<bool>(timestamp_files_[camera_id]) && success;
@@ -1387,48 +1494,42 @@ class H264Mp4Recorder::Impl {
     return success;
   }
 
-  bool RemuxCamera(int camera_id) noexcept {
+  bool FinishLiveOutputs() noexcept {
+    // 四路已并行写入和核对，逐路回收；单路失败不能跳过其他子进程。
+    bool ok = true;
+    for (int id = 0; id < kMaxChannels; ++id) {
+      if (!CameraEnabled(camera_mask_, id)) continue;
+      if (!FinishLiveCamera(id)) ok = false;
+    }
+    return ok;
+  }
+
+  bool FinishLiveCamera(int camera_id) noexcept {
+    auto& mux = muxes_[camera_id];
+    if (mux.writer.pid < 0) return false;
     const std::string prefix = "camera" + std::to_string(camera_id);
-    const fs::path raw = staging_path_ / (prefix + ".h264");
     const fs::path temporary_mp4 = staging_path_ / ("." + prefix + ".mp4.tmp");
     const fs::path final_mp4 = staging_path_ / (prefix + ".mp4");
     const fs::path log = staging_path_ / (prefix + "_ffmpeg.log");
-    std::error_code size_error;
-    const uint64_t raw_bytes = fs::file_size(raw, size_error);
-    if (size_error) {
-      std::lock_guard<RealtimeMutex> lock(mutex_);
-      if (error_.empty()) error_ = "read raw H264 size failed: " + size_error.message();
-      return false;
-    }
-    const uint32_t remux_timeout_ms = remux_timeout_override_ms_ != 0U
-                                          ? remux_timeout_override_ms_
-                                          : RemuxTimeoutForBytes(raw_bytes);
-    std::vector<std::string> arguments = {
-        ffmpeg_path_, "-v", "error", "-fflags", "+genpts", "-r",
-        std::to_string(fps_), "-f", "h264", "-i", raw.string(), "-an",
-        "-c:v", "copy", "-movflags",
-        "use_metadata_tags+empty_moov+default_base_moof+frag_keyframe",
-        "-metadata", "start_abs_timestamp_ns=" +
-            std::to_string(first_timestamp_by_camera_[camera_id]),
-        "-metadata", "timestamp_index=" + prefix + "_timestamps.csv",
-        "-metadata", "frame_rate=" + std::to_string(fps_), "-f", "mp4", "-y",
-        temporary_mp4.string()};
+    const uint32_t timeout = remux_timeout_override_ms_ != 0U
+                                 ? remux_timeout_override_ms_ : kFfmpegRemuxBaseTimeoutMs;
     std::string process_error;
-    if (RunProcess(arguments, log, remux_timeout_ms,
-                   remux_terminate_grace_ms_, false, &process_error) != 0) {
-      std::lock_guard<RealtimeMutex> lock(mutex_);
-      if (error_.empty()) error_ = process_error;
-      return false;
-    }
+    const bool mux_ok = WaitForProcessWithDeadline(std::exchange(mux.writer.pid, -1), log,
+        timeout, remux_terminate_grace_ms_, "ffmpeg", &process_error) == 0;
+    mux.sealed.store(true);
+    if (mux.reader.joinable()) mux.reader.join();
     const fs::path probe_log = staging_path_ / (prefix + "_ffprobe.log");
-    const std::vector<std::string> probe_arguments = {
-        ffprobe_path_, "-v", "error", "-select_streams", "v:0", "-count_frames",
-        "-show_entries", "stream=nb_read_frames", "-of",
-        "default=noprint_wrappers=1:nokey=1", temporary_mp4.string()};
-    if (RunProcess(probe_arguments, probe_log, remux_timeout_ms,
-                   remux_terminate_grace_ms_, true, &process_error) != 0) {
+    std::string probe_error;
+    const bool probe_ok = mux.probe.pid >= 0 &&
+        WaitForProcessWithDeadline(std::exchange(mux.probe.pid, -1), probe_log, timeout,
+                                   remux_terminate_grace_ms_, "ffprobe", &probe_error) == 0;
+    if (!mux_ok || !probe_ok || !mux.verified_input || written_by_camera_[camera_id] == 0) {
       std::lock_guard<RealtimeMutex> lock(mutex_);
-      if (error_.empty()) error_ = process_error;
+      if (error_.empty()) {
+        if (!mux_ok) error_ = process_error;
+        else if (!mux.verified_input) error_ = "incomplete MP4 verification stream for " + prefix;
+        else error_ = probe_error;
+      }
       return false;
     }
     uint64_t decoded_frames = 0U;
@@ -1447,12 +1548,6 @@ class H264Mp4Recorder::Impl {
     if (error) {
       std::lock_guard<RealtimeMutex> lock(mutex_);
       if (error_.empty()) error_ = "publish camera MP4 failed: " + error.message();
-      return false;
-    }
-    fs::remove(raw, error);
-    if (error) {
-      std::lock_guard<RealtimeMutex> lock(mutex_);
-      if (error_.empty()) error_ = "remove remuxed H264 source failed: " + error.message();
       return false;
     }
     fs::remove(log, error);
@@ -1804,7 +1899,7 @@ class H264Mp4Recorder::Impl {
   std::thread worker_;
   std::deque<EncodedJob> encoded_queue_;
   std::deque<OutputImuSample> imu_queue_;
-  std::array<std::ofstream, kMaxChannels> raw_files_;
+  std::array<LiveMux, kMaxChannels> muxes_{};
   std::array<std::ofstream, kMaxChannels> timestamp_files_;
   std::array<std::vector<uint8_t>, kMaxChannels> cached_sps_;
   std::array<std::vector<uint8_t>, kMaxChannels> cached_pps_;
@@ -1818,7 +1913,6 @@ class H264Mp4Recorder::Impl {
   std::array<ExposureRecord, 1024> exposure_queue_{};
   size_t exposure_head_ = 0, exposure_count_ = 0;
   std::array<bool, kMaxChannels> resync_required_{};
-  std::array<uint64_t, kMaxChannels> first_timestamp_by_camera_{};
   std::array<uint64_t, kMaxChannels> written_by_camera_{};
   uint64_t last_imu_sequence_ = 0U;
   H264Mp4RecorderStats stats_;
@@ -1936,11 +2030,6 @@ void H264Mp4Recorder::SetEncodedQueueByteCapacityForTest(
 void H264Mp4Recorder::SetRemuxTimeoutForTest(
     uint32_t timeout_ms, uint32_t terminate_grace_ms) noexcept {
   impl_->SetRemuxTimeoutForTest(timeout_ms, terminate_grace_ms);
-}
-
-uint32_t H264Mp4Recorder::RemuxTimeoutForBytesForTest(
-    uint64_t raw_bytes) const noexcept {
-  return impl_->RemuxTimeoutForBytesForTest(raw_bytes);
 }
 
 void H264Mp4Recorder::FailPublicationReceiptAfterRenameForTest() noexcept {

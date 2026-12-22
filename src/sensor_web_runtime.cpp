@@ -156,12 +156,15 @@ class SensorWebRuntime::Impl {
       }
       else if (recording && n == 64 && Get32(message) == kRecordingCommandMagic &&
                message[4] == 0 && message[5] == 1 && message[6] == 0 && message[7] == 64 &&
-               Get64(message+8) == generation && Get32(message+36) == 0 && Get64(message+56) == 0) {
+               Get64(message+8) == generation && Get32(message+36) == 0) {
         RecordingCommand command;
         command.action = Get32(message+16); command.format = Get32(message+20);
         command.storage = Get32(message+24); command.frame_skip = Get32(message+28);
         command.drop_min_interval = Get32(message+32); command.request_id = Get64(message+40);
         command.expected_session_id = Get64(message+48);
+        command.expected_diskseq = Get64(message+56);
+        if (command.expected_diskseq && command.action != 3 &&
+            !(command.action == 1 && command.storage == 1)) continue;
         try { recording->Submit(command); } catch (...) {}
       }
     }

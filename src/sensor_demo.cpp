@@ -445,7 +445,7 @@ void StopImuAndFinishRecordersBeforeSc132Stop(const robobaton_demo::Sc132Shutdow
                                shutdown.consumer_join_ok && shutdown.ownership_quiescent &&
                                shutdown.rtsp_status_ok && shutdown.rtsp_close_ok;
   if (context->sessions) context->sessions->Shutdown(session_success, context->imu_final_health);
-  // RTSP close 已结束encoded callback，随后再join recorder并执行无重编码remux。
+  // RTSP close 已结束编码回调，随后排空录制队列、关闭分片并核对帧数。
   if (context->record_mp4_requested && context->mp4_recorder != nullptr &&
       !context->mp4_finish_done) {
     if (context->imu_stats != nullptr) {
@@ -879,6 +879,9 @@ int main(int argc, char** argv) {
   if (imu_thread.joinable()) {
     imu_thread.join();
   }
+
+  // After the producer callbacks stop, join the Web sender while sessions is still alive.
+  web.Stop();
 
   // IMU 高速终端输出已结束，最终摘要恢复普通 stdout flags，便于脚本稳定读取。
   output_mode.reset();

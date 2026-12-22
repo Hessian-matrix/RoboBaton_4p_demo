@@ -28,6 +28,7 @@ struct H264Mp4RecorderStats {
   uint64_t encoded_queue_full_drops = 0U;
   uint64_t encoded_queue_byte_capacity = 0U;
   uint64_t encoded_queue_current_bytes = 0U;
+  uint64_t encoded_inflight_bytes = 0U;
   uint64_t encoded_queue_byte_high_watermark = 0U;
   uint64_t encoded_queue_byte_full_drops = 0U;
   uint64_t encoded_bytes_written = 0U;
@@ -104,7 +105,6 @@ class H264Mp4Recorder final {
   void SetEncodedQueueByteCapacityForTest(uint64_t byte_capacity) noexcept;
   void SetRemuxTimeoutForTest(uint32_t timeout_ms,
                               uint32_t terminate_grace_ms) noexcept;
-  uint32_t RemuxTimeoutForBytesForTest(uint64_t raw_bytes) const noexcept;
   void FailPublicationReceiptAfterRenameForTest() noexcept;
   void FailFinalDirectoryQuarantineForTest() noexcept;
   void FailQuarantinedSessionParentSyncForTest() noexcept;

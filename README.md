@@ -15,19 +15,16 @@
 
 `demo/` 是 non-ROS 完整运行包。请使用配套的 V2 系统；仅更新应用不会升级系统。
 
-预编译包须在与其匹配的源码提交上校验，不能直接用后续的 `V2_main` 源码。在完整仓库根目录执行：
+请使用交付清单指定的完整 Git 仓库版本，保留其中配套的源码和 `demo/`。不要切换到其他版本再校验，也不要只按 `VERSION` 判断是否匹配。在仓库根目录执行：
 
 ```bash
-git worktree add --detach ../robobaton-runtime-2.0.0 e95a14ae682a9fffed0f4323fe34c7f6e957564d
-cd ../robobaton-runtime-2.0.0
+sha256sum demo/manifest.sha256
 python3 scripts/verify_runtime_package.py demo --portable
 ```
 
-校验源码提交／输入、载荷、符号链接、ELF 与 ABI；`--portable` 不要求原构建机工具链文件，构建机省略此选项还会核验原始工具链。`demo/manifest.sha256` 的 SHA-256 为：
+先把第一条命令的结果与发布方独立提供的清单摘要比对。第二条核对来源、源码输入、载荷、符号链接、ELF 和 ABI，不要求原构建机工具链。`demo/runtime-provenance.json` 中 `repository_states.runtime_source.status` 非空表示由未冻结的工作树生成；即使校验通过，也只能作为候选包。
 
-```text
-ecb2a043e5d52ee4133b4ba9a018ec0af2c1b2ff1a271f3d2e5cab1ff9454b0f
-```
+网页 TF 卡录制和安全弹出依赖配套系统的自动挂载服务。只替换 `demo/` 不会安装该服务，TF 不可用时不会自动改存到 eMMC。
 
 ## 开始使用
 

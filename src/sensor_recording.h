@@ -19,6 +19,7 @@ struct RecordingCommand {
   uint32_t drop_min_interval = 10;
   uint64_t request_id = 0;
   uint64_t expected_session_id = 0;
+  uint64_t expected_diskseq = 0;
 };
 
 // One lifecycle worker owns start/drain/publish. The admission gate protects

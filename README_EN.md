@@ -15,19 +15,16 @@ This repository builds user-side examples, not the underlying runtime libraries.
 
 `demo/` is the complete non-ROS runtime package. Use the matching V2 system; updating the application alone does not update the system.
 
-Verify the prebuilt package against its matching source commit, not later `V2_main` source. From the root of the complete repository, run:
+Use the full Git checkout specified in the delivery inventory, keeping its sources and `demo/` together. Do not switch to another revision for verification or rely on `VERSION` alone. From the repository root, run:
 
 ```bash
-git worktree add --detach ../robobaton-runtime-2.0.0 e95a14ae682a9fffed0f4323fe34c7f6e957564d
-cd ../robobaton-runtime-2.0.0
+sha256sum demo/manifest.sha256
 python3 scripts/verify_runtime_package.py demo --portable
 ```
 
-This checks source commits/inputs, payload, symlinks, ELF, and ABI. `--portable` does not require original build-host toolchain files; omit it on the build host to check those files too. SHA-256 of `demo/manifest.sha256`:
+Compare the first result with the manifest digest supplied independently by the publisher. The second command checks provenance, source inputs, payload, symlinks, ELF and ABI without requiring the original toolchain. A nonempty `repository_states.runtime_source.status` in `demo/runtime-provenance.json` identifies a working-tree build. Even if verification passes, it is only a candidate.
 
-```text
-ecb2a043e5d52ee4133b4ba9a018ec0af2c1b2ff1a271f3d2e5cab1ff9454b0f
-```
+Web recording to a TF card and safe ejection require the matching system's automount service. Replacing `demo/` alone does not install it. If the card is unavailable, recording does not fall back to eMMC.
 
 ## Getting Started
 

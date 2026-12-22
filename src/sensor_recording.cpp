@@ -1,4 +1,5 @@
 #include "sensor_recording.h"
+#include "tf_storage.h"
 #include "sensor_bag_recorder.h"
 #include "h264_mp4_recorder.h"
 
@@ -34,26 +35,25 @@ std::string Quote(const std::string& text) {
   }
   return result + '"';
 }
-// TF must be the actual mounted filesystem, never an absent card's eMMC directory.
-fs::path StorageRoot(uint32_t storage) {
-  if (storage == 0) return "/root/demo/save_data";
-  const fs::path mount = "/mnt/sdcard";
-  struct stat device{}, parent{};
-  if (lstat(mount.c_str(), &device) != 0 || !S_ISDIR(device.st_mode) ||
-      stat("/mnt", &parent) != 0 || device.st_dev == parent.st_dev)
-    throw std::runtime_error("TF card is not mounted at /mnt/sdcard");
-  return mount / "recordings";
-}
 }
 
 class SensorRecording::Impl {
  public:
-  explicit Impl(const Options& input) : options(input) { worker = std::thread([this] { Run(); }); }
+  explicit Impl(const Options& input) : options(input) {
+    worker = std::thread([this] { Run(); });
+    try {
+      if (options.web_enabled) card_worker = std::thread([this] { MonitorCard(); });
+    } catch (...) {
+      Shutdown(false, nullptr);
+      throw;
+    }
+  }
   ~Impl() { Shutdown(false, nullptr); }
   Options options;
   mutable std::mutex state_mutex;
-  std::condition_variable wake;
-  std::thread worker;
+  std::condition_variable wake, card_wake;
+  std::thread worker, card_worker;
+  std::mutex card_io;
   bool closing = false, pending = false, ready = false, source_success = false;
   bool busy = false;
   RecordingCommand command;
@@ -64,6 +64,9 @@ class SensorRecording::Impl {
   bool startup_mp4 = false;
   uint64_t bytes = 0, dropped = 0, free_bytes = 0;
   uint64_t dropped_frames = 0;
+  tf_storage::Snapshot tf;
+  uint64_t tf_checked_ms = 0, busy_sequence = 0;
+  tf_storage::Descriptor pinned_card{-1};
   std::atomic<bool> saving{false};
   RealtimeMutex admission;
   SensorBagRecorder* bag = nullptr;
@@ -99,11 +102,22 @@ class SensorRecording::Impl {
     std::lock_guard<std::mutex> lock(state_mutex);
     request_id = input.request_id;
     reply = 400;
-    if (!input.request_id || (input.action != 1 && input.action != 2)) return;
+    if (!input.request_id || input.action < 1 || input.action > 3) return;
     if (closing || !ready) { reply = 503; return; }
     if (input.expected_session_id != id || busy || pending) { reply = 409; return; }
-    if (input.action == 1) {
-      if (state == "recording" || state == "stopping" || !cleanup) { reply = 409; return; }
+    if (input.action != 2 && (saving.load() || state == "recording" || state == "stopping" || !cleanup)) {
+      reply = 409; return;
+    }
+    if (input.action == 3 || (input.action == 1 && input.storage == 1)) {
+      if (!tf.Mounted() || NowMs() - tf_checked_ms > 1000 || !input.expected_diskseq ||
+          tf.sequence != input.expected_diskseq || (input.action == 1 && tf.available < tf_storage::kMinimumFree)) {
+        reply = 409; return;
+      }
+    }
+    if (input.action == 3) {
+      tf = {};
+      tf.state = "ejecting"; tf.sequence = input.expected_diskseq;
+    } else if (input.action == 1) {
       if ((input.format != 1 && input.format != 2) || input.storage > 1 ||
           input.frame_skip > 1 || input.drop_min_interval < 2 ||
           (input.frame_skip && input.drop_min_interval != 2) ||
@@ -129,8 +143,13 @@ class SensorRecording::Impl {
   std::string Json() const {
     std::lock_guard<std::mutex> lock(state_mutex);
     const auto duration = started_ms ? (ended_ms ? ended_ms : NowMs()) - started_ms : 0;
+    const tf_storage::Snapshot unavailable;
+    const auto& card = tf.state == "ejecting" || NowMs() - tf_checked_ms <= 1000 ? tf : unavailable;
     std::ostringstream out;
     out << "{\"request_id\":\"" << request_id << "\",\"reply_code\":" << reply
+        << ",\"tf\":{\"state\":" << Quote(card.state) << ",\"filesystem\":" << Quote(card.filesystem)
+        << ",\"diskseq\":\"" << card.sequence << "\",\"total_bytes\":\"" << card.total
+        << "\",\"used_bytes\":\"" << card.used << "\",\"free_bytes\":\"" << card.available << "\"}"
         << ",\"session_id\":\"" << id << "\",\"state\":" << Quote(state)
         << ",\"format\":" << Quote(format) << ",\"storage\":" << Quote(storage)
         << ",\"path\":" << Quote(path.substr(0, 2048)) << ",\"error\":" << Quote(error.substr(0, 768))
@@ -146,12 +165,25 @@ class SensorRecording::Impl {
   }
   void Start(const RecordingCommand& input) {
     const auto next_id = NewId();
-    const auto root = StorageRoot(input.storage);
+    const fs::path root = input.storage ? fs::path(tf_storage::kMount) / "recordings" : "/root/demo/save_data";
+    // 从核对设备起直到封装结束一直持有目录，正常卸载不能在两次路径访问之间穿插。
+    tf_storage::Descriptor card(input.storage ? open(tf_storage::kMount, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) : -1);
+    if (input.storage) {
+      if (card.fd < 0) throw std::runtime_error("TF card unavailable");
+      const auto current = tf_storage::Inspect(card.fd);
+      if (!current.Mounted() || current.sequence != input.expected_diskseq)
+        throw std::runtime_error("TF card changed or unavailable");
+    }
     if (fs::is_symlink(root)) throw std::runtime_error("recording root must not be a symlink");
     fs::create_directories(root);
     struct statvfs space{};
     if (statvfs(root.c_str(), &space) != 0) throw std::runtime_error("recording storage unavailable");
-    if (space.f_bavail * static_cast<uint64_t>(space.f_frsize) < 64ULL*1024*1024)
+    if (input.storage) {
+      struct stat parent{}, directory{};
+      if (fstat(card.fd, &parent) || lstat(root.c_str(), &directory) || !S_ISDIR(directory.st_mode) ||
+          parent.st_dev != directory.st_dev) throw std::runtime_error("TF recording directory mismatch");
+    }
+    if (space.f_bavail * static_cast<uint64_t>(space.f_frsize) < tf_storage::kMinimumFree)
       throw std::runtime_error("recording storage has less than 64 MiB free");
     const auto output = root / ("session-" + std::to_string(next_id) + (input.format == 1 ? ".bag" : ""));
     Options selected = options;
@@ -172,9 +204,11 @@ class SensorRecording::Impl {
       PrepareRecording();
       owned_bag = std::move(next_bag); owned_mp4 = std::move(next_mp4);
       bag = owned_bag.get(); mp4 = owned_mp4.get(); adopted = false;
+      std::swap(pinned_card.fd, card.fd);
       saving.store(true, std::memory_order_release);
     }
     std::lock_guard<std::mutex> lock(state_mutex);
+    busy_sequence = 0;
     id = next_id; path = output.string(); format = input.format == 1 ? "rosbag" : "mp4";
     storage = input.storage ? "tf" : "runtime"; state = "recording";
     error.clear(); outcome.clear(); complete = false; cleanup = true;
@@ -207,7 +241,7 @@ class SensorRecording::Impl {
     try { if (bag) bag->ObserveImu(mapped); if (mp4) mp4->ObserveImu(mapped); }
     catch (...) { admission_failed = true; }
   }
-  void Stop(bool success) noexcept {
+  void Stop(bool success, bool low_space = false) noexcept {
     SensorBagRecorder* finished_bag;
     H264Mp4Recorder* finished_mp4;
     if (!saving.load(std::memory_order_acquire)) return;
@@ -252,8 +286,10 @@ class SensorRecording::Impl {
       result_outcome = H264Mp4FinishOutcomeName(result.outcome);
       data_complete = result.data_complete; cleanup_complete = result.cleanup_complete;
     }
+    if (pinned_card.fd >= 0) { close(pinned_card.fd); pinned_card.fd = -1; }
     std::lock_guard<std::mutex> lock(state_mutex);
     bytes = final_bytes; dropped = final_dropped; dropped_frames = final_frames;
+    if (low_space && result_error.empty()) result_error = "Low storage: recording stopped to reserve finalization space";
     if (!result_path.empty()) path = result_path;
     error = result_error; outcome = result_outcome; complete = data_complete; cleanup = cleanup_complete;
     state = complete ? "complete" : (result_outcome == "published_partial" ? "partial" : "failed");
@@ -261,29 +297,77 @@ class SensorRecording::Impl {
     std::fprintf(stdout, "SENSOR_RECORDING_RESULT session_id=%llu format=%s outcome=%s data_complete=%s cleanup_complete=%s\n",
                  static_cast<unsigned long long>(id), format.c_str(), outcome.c_str(), complete ? "yes" : "no", cleanup ? "yes" : "no");
   }
+  void MonitorCard() {
+    std::unique_lock<std::mutex> lock(state_mutex);
+    while (!closing) {
+      lock.unlock();
+      RefreshCard();
+      lock.lock();
+      card_wake.wait_for(lock, std::chrono::milliseconds(400), [this] { return closing; });
+    }
+  }
+  void RefreshCard() {
+    // 与弹出互斥，防止旧查询覆盖弹出结果。检查期间不占用状态锁或采集锁。
+    std::lock_guard<std::mutex> io(card_io);
+    {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      if (closing || tf.state == "ejecting" || state == "starting") return;
+    }
+    const auto now = NowMs();
+    auto snapshot = tf_storage::Inspect();
+    std::lock_guard<std::mutex> lock(state_mutex);
+    if (closing || tf.state == "ejecting") return;
+    if (snapshot.Mounted() && snapshot.sequence == busy_sequence) snapshot.state = "busy";
+    tf = std::move(snapshot); tf_checked_ms = now;
+  }
+  void Eject(uint64_t sequence) {
+    std::lock_guard<std::mutex> io(card_io);
+    const auto result = tf_storage::Exchange("eject " + std::to_string(sequence), 3000);
+    auto snapshot = tf_storage::Inspect();
+    std::lock_guard<std::mutex> lock(state_mutex);
+    busy_sequence = result == "busy" ? sequence : 0;
+    if (snapshot.Mounted() && snapshot.sequence == busy_sequence) snapshot.state = "busy";
+    tf = std::move(snapshot); tf_checked_ms = NowMs();
+    busy = false;
+  }
   void Refresh() {
-    uint64_t written = 0, lost = 0, lost_frames = 0;
+    uint64_t written = 0, lost = 0, lost_frames = 0, pending_bytes = 0;
     bool failed = false;
     {
       std::lock_guard<RealtimeMutex> gate(admission);
       if (bag) { const auto stats = bag->SnapshotStats(); written = stats.writer_stats.raw_write_bytes;
         lost = stats.recorder_dropped_groups; failed = bag->HasFatalError() || bag->DropPolicyStopped(); }
       if (mp4) { const auto stats = mp4->SnapshotStats(); written = stats.encoded_bytes_written;
+        pending_bytes = stats.encoded_queue_current_bytes + stats.encoded_inflight_bytes;
         lost_frames = stats.encoded_frames_dropped; failed = mp4->HasFatalError(); }
       failed = saving.load() && (failed || admission_failed);
     }
     std::string current_path;
-    { std::lock_guard<std::mutex> lock(state_mutex);
+    {
+      std::lock_guard<std::mutex> lock(state_mutex);
       if (saving.load()) { bytes = written; dropped = lost; dropped_frames = lost_frames; }
-      current_path = path;
-      if (failed) { busy = true; state = "stopping"; }
+      if (saving.load() || storage != "tf") current_path = path;
+      else if (!tf.Mounted()) free_bytes = 0;
     }
     struct statvfs space{};
+    bool low_space = false;
     if (!current_path.empty() && statvfs(fs::path(current_path).parent_path().c_str(), &space) == 0) {
       std::lock_guard<std::mutex> lock(state_mutex);
       free_bytes = space.f_bavail * static_cast<uint64_t>(space.f_frsize);
+      low_space = saving.load() && !adopted && tf_storage::LowSpace(free_bytes, pending_bytes);
     }
-    if (failed) { Stop(false); std::lock_guard<std::mutex> lock(state_mutex); busy = false; }
+    if (failed || low_space) {
+      {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        if (closing || !saving.load()) return;
+        if (pending && !failed) return;
+        // 已接受的停止命令与写入故障重叠时，以失败路径收尾，不再执行第二次停止。
+        pending = false;
+        busy = true; state = "stopping";
+      }
+      Stop(!failed, low_space && !failed);
+      std::lock_guard<std::mutex> lock(state_mutex); busy = false;
+    }
   }
   void Run() noexcept {
     for (;;) {
@@ -297,7 +381,11 @@ class SensorRecording::Impl {
       }
       if (quit) { Stop(source_success); return; }
       try {
-        if (execute) { if (next.action == 1) Start(next); else Stop(true); }
+        if (execute) {
+          if (next.action == 1) Start(next);
+          else if (next.action == 2) Stop(true);
+          else { Eject(next.expected_diskseq); continue; }
+        }
         Refresh();
       } catch (const std::exception& failure) {
         std::lock_guard<std::mutex> lock(state_mutex);
@@ -315,8 +403,10 @@ class SensorRecording::Impl {
       closing = true; source_success = success;
       if (final) final_health = *final;
       wake.notify_one();
+      card_wake.notify_one();
     }
     if (worker.joinable()) worker.join();
+    if (card_worker.joinable()) card_worker.join();
   }
 };
 
