@@ -2,7 +2,7 @@
 set -eu
 
 if [ "$#" -eq 1 ] && [ "$1" = "-version" ]; then
-  printf '%s\n' "ffprobe-frame-count-helper 1.1 (uses ffmpeg, no media copy)"
+  printf '%s\n' "ffprobe-frame-count-helper 1.2 (file or live fragmented MP4)"
   exit 0
 fi
 
@@ -18,6 +18,10 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || { printf '%s\n' "ffprobe helper: -v requires a value" >&2; exit 2; }
       shift
+      ;;
+    -seekable)
+      [ "${2:-}" = 0 ] || exit 2
+      shift 2
       ;;
     -select_streams)
       shift
@@ -69,7 +73,14 @@ case "$output_format" in
     exit 2
     ;;
 esac
-[ -n "$input" ] && [ -f "$input" ] || { printf '%s\n' "ffprobe helper: input file is missing" >&2; exit 2; }
+set --
+if [ "$input" = /proc/self/fd/3 ] && [ -p "$input" ]; then
+  # 实时分片流只有顺序读取，不能回退到文件尾查询索引。
+  set -- -seekable 0
+elif [ ! -f "$input" ]; then
+  printf '%s\n' "ffprobe helper: input file is missing" >&2
+  exit 2
+fi
 
 ffmpeg_bin="$(command -v ffmpeg || true)"
 [ -n "$ffmpeg_bin" ] && [ -x "$ffmpeg_bin" ] || { printf '%s\n' "ffprobe helper: ffmpeg executable not found in PATH" >&2; exit 127; }
@@ -77,7 +88,7 @@ ffmpeg_bin="$(command -v ffmpeg || true)"
 # A fragmented MP4 sink exercises the same packet counting path without writing
 # another full recording beside the input. The input directory may be read-only.
 set +e
-output="$("$ffmpeg_bin" -hide_banner -nostdin -stats -i "$input" -map 0:v:0 -c:v copy -movflags frag_keyframe+empty_moov -f mp4 -y /dev/null 2>&1)"
+output="$("$ffmpeg_bin" -hide_banner -nostdin -xerror -stats -stats_period 3600 "$@" -i "$input" -map 0:v:0 -c:v copy -movflags frag_keyframe+empty_moov -f mp4 -y /dev/null 2>&1)"
 rc=$?
 set -e
 if [ "$rc" -ne 0 ]; then
